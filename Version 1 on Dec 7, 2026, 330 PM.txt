@@ -1,0 +1,9 @@
+Version 1 on Dec 7, 2026, 3:30 PM
+Deployment ID
+
+AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY
+
+
+Web app
+URL
+https://script.google.com/macros/s/AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY/exec
