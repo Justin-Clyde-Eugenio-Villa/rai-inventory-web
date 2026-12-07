@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAI Lab Inventory — KMITL Robotics &amp; AI</title>
+  <meta
+    name="description"
+    content="Mobile-responsive Robotics &amp; AI lab equipment inventory, checkout approval, QR scanning, and damage dispute tracker."
+  />
+
+  <!-- Favicon using KMITL RAI Logo -->
+  <link rel="icon" type="image/png" href="assets/rai_logo.png" />
+  <link rel="apple-touch-icon" href="assets/rai_logo.png" />
+
+  <!-- Google Fonts: Plus Jakarta Sans + JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+
+  <!-- Tailwind CSS (CDN) + Custom Brand Palette -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#FFF7ED',
+              100: '#FFEDD5',
+              200: '#FED7AA',
+              300: '#FDBA74',
+              400: '#FB923C',
+              500: '#F97316', // Primary Orange
+              600: '#EA580C',
+              700: '#C2410C',
+              800: '#9A3412',
+              900: '#7C2D12',
+            },
+            amber: {
+              50: '#FFFBEB',
+              100: '#FEF3C7',
+              200: '#FDE68A',
+              300: '#FCD34D',
+              400: '#FBBF24',
+              500: '#F59E0B', // Secondary Yellow/Amber
+              600: '#D97706',
+              700: '#B45309',
+              800: '#92400E',
+              900: '#78350F',
+            },
+          },
+          fontFamily: {
+            sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'ui-monospace', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <!-- Custom Styles -->
+  <link rel="stylesheet" href="css/styles.css" />
+
+  <!-- Third-party Zero-Build CDN Libraries -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
+</head>
+<body class="min-h-screen flex flex-col text-slate-900 antialiased selection:bg-orange-200 selection:text-orange-950">
+
+  <!-- Top Orange-Amber Brand Accent Bar -->
+  <div class="rai-brand-stripe h-1 w-full sticky top-0 z-50"></div>
+
+  <!-- Sticky Navigation Header -->
+  <header class="sticky top-1 z-40 bg-white/95 backdrop-blur-md border-b border-orange-100/90 shadow-sm">
+    <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
+      <div class="h-16 flex items-center justify-between gap-2 sm:gap-4">
+
+        <!-- Brand Logo & App Name -->
+        <button
+          type="button"
+          id="btn-brand-home"
+          class="flex items-center gap-2.5 sm:gap-3 text-left group focus:outline-none shrink-0"
+          aria-label="Go to Dashboard"
+        >
+          <img
+            src="assets/rai_logo.png"
+            alt="KMITL Robotics & AI Logo"
+            class="h-8 sm:h-10 w-auto object-contain transition-transform duration-150 group-hover:scale-[1.02]"
+          />
+          <div class="hidden sm:flex flex-col leading-tight border-l border-orange-200 pl-3">
+            <span class="text-sm font-extrabold tracking-tight text-slate-900">
+              RAI <span class="text-[#F97316]">Inventory</span>
+            </span>
+            <span class="text-[11px] font-medium text-slate-500">Lab Equipment Hub</span>
+          </div>
+        </button>
+
+        <!-- Desktop Primary Navigation Tabs -->
+        <nav class="hidden md:flex items-center gap-1" aria-label="Main navigation">
+          <button
+            type="button"
+            data-tab="dashboard"
+            class="nav-tab-btn is-active flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
+          >
+            <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
+            <span>Dashboard</span>
+          </button>
+          <button
+            type="button"
+            data-tab="inventory"
+            class="nav-tab-btn flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
+          >
+            <i data-lucide="cpu" class="w-4 h-4"></i>
+            <span>Inventory</span>
+          </button>
+          <button
+            type="button"
+            data-tab="loans"
+            class="nav-tab-btn flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
+          >
+            <i data-lucide="arrow-left-right" class="w-4 h-4"></i>
+            <span id="nav-loans-label">Loans</span>
+            <span
+              id="nav-badge-loans"
+              class="hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300"
+            >0</span>
+          </button>
+          <button
+            type="button"
+            data-tab="disputes"
+            class="nav-tab-btn flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
+          >
+            <i data-lucide="shield-alert" class="w-4 h-4"></i>
+            <span>Disputes</span>
+            <span
+              id="nav-badge-disputes"
+              class="hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-red-100 text-red-700 border border-red-200"
+            >0</span>
+          </button>
+        </nav>
+
+        <!-- Right Action Controls & Account Switcher -->
+        <div class="flex items-center gap-1.5 sm:gap-2">
+          <!-- QR Scanner Trigger -->
+          <button
+            type="button"
+            id="btn-open-qr"
+            class="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-orange-200 bg-orange-50/80 text-[#EA580C] hover:bg-orange-100 text-xs sm:text-sm font-semibold transition-colors"
+            title="Scan Equipment QR Label"
+          >
+            <i data-lucide="qr-code" class="w-4 h-4"></i>
+            <span class="hidden lg:inline">Scan QR</span>
+          </button>
+
+          <!-- AI Assistant Header Trigger -->
+          <button
+            type="button"
+            id="btn-header-ai"
+            class="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-gradient-to-r from-[#F97316] to-[#F59E0B] text-white text-xs sm:text-sm font-semibold shadow-sm hover:brightness-105 transition"
+            title="Open RAI AI Assistant"
+          >
+            <i data-lucide="sparkles" class="w-4 h-4"></i>
+            <span class="hidden xl:inline">RAI AI</span>
+            <span
+              id="header-ai-dot"
+              class="w-2 h-2 rounded-full bg-amber-200 ring-2 ring-white/50"
+              title="LLM status"
+            ></span>
+          </button>
+
+          <!-- Manual Sync / Refresh Button -->
+          <button
+            type="button"
+            id="btn-refresh"
+            class="p-2 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-[#F97316] hover:border-orange-200 transition-colors"
+            title="Refresh live data from Google Sheets"
+            aria-label="Refresh data"
+          >
+            <i data-lucide="refresh-cw" id="icon-refresh" class="w-4 h-4"></i>
+          </button>
+
+          <!-- Auth Slot (Populated dynamically: Demo Role Switcher or Google OAuth) -->
+          <div id="auth-header-slot" class="relative"></div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Global Status / Setup / Standing Banners -->
+  <div id="global-banners" class="max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 pt-3 space-y-2.5"></div>
+
+  <!-- Main SPA View Container -->
+  <main id="main-content" class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6">
+    <!-- Initial Loading State -->
+    <div class="flex flex-col items-center justify-center py-24 text-center">
+      <div class="w-12 h-12 rounded-2xl bg-orange-100 border border-orange-200 flex items-center justify-center mb-4">
+        <div class="w-6 h-6 border-2 border-[#F97316] border-t-transparent rounded-full animate-spin"></div>
+      </div>
+      <h2 class="text-base font-bold text-slate-800">Loading RAI Lab Inventory…</h2>
+      <p class="text-sm text-slate-500 mt-1">Connecting to inventory snapshot</p>
+    </div>
+  </main>
+
+  <!-- Compact Footer (Desktop) -->
+  <footer class="hidden md:block border-t border-slate-200/80 bg-white/60 py-3.5 mt-auto">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 flex items-center justify-between text-xs text-slate-500">
+      <div class="flex items-center gap-2">
+        <span class="font-semibold text-slate-700">KMITL Robotics &amp; AI International Program</span>
+        <span>·</span>
+        <span>Zero-Build Static SPA + Google Apps Script</span>
+      </div>
+      <div id="footer-sync-meta" class="font-mono-code text-[11px] text-slate-400">
+        Syncing…
+      </div>
+    </div>
+  </footer>
+
+  <!-- Mobile Bottom Navigation Bar -->
+  <nav
+    id="mobile-bottom-nav"
+    class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-orange-100 shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
+    aria-label="Mobile navigation"
+  >
+    <div class="grid grid-cols-4 h-16 px-1">
+      <button
+        type="button"
+        data-tab="dashboard"
+        class="mobile-nav-btn is-active flex flex-col items-center justify-center gap-0.5 text-slate-500"
+      >
+        <span class="mobile-nav-pill px-3 py-1 rounded-full transition-colors">
+          <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
+        </span>
+        <span class="text-[11px] font-semibold">Dashboard</span>
+      </button>
+
+      <button
+        type="button"
+        data-tab="inventory"
+        class="mobile-nav-btn flex flex-col items-center justify-center gap-0.5 text-slate-500"
+      >
+        <span class="mobile-nav-pill px-3 py-1 rounded-full transition-colors">
+          <i data-lucide="cpu" class="w-4 h-4"></i>
+        </span>
+        <span class="text-[11px] font-semibold">Inventory</span>
+      </button>
+
+      <button
+        type="button"
+        data-tab="loans"
+        class="mobile-nav-btn relative flex flex-col items-center justify-center gap-0.5 text-slate-500"
+      >
+        <span class="mobile-nav-pill px-3 py-1 rounded-full transition-colors">
+          <i data-lucide="arrow-left-right" class="w-4 h-4"></i>
+        </span>
+        <span class="text-[11px] font-semibold">Loans</span>
+        <span
+          id="mobile-badge-loans"
+          class="hidden absolute top-1 right-4 min-w-[16px] h-4 px-1 flex items-center justify-center text-[9px] font-bold rounded-full bg-[#F59E0B] text-white"
+        >0</span>
+      </button>
+
+      <button
+        type="button"
+        data-tab="disputes"
+        class="mobile-nav-btn relative flex flex-col items-center justify-center gap-0.5 text-slate-500"
+      >
+        <span class="mobile-nav-pill px-3 py-1 rounded-full transition-colors">
+          <i data-lucide="shield-alert" class="w-4 h-4"></i>
+        </span>
+        <span class="text-[11px] font-semibold">Disputes</span>
+        <span
+          id="mobile-badge-disputes"
+          class="hidden absolute top-1 right-4 min-w-[16px] h-4 px-1 flex items-center justify-center text-[9px] font-bold rounded-full bg-red-500 text-white"
+        >0</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Floating AI Assistant FAB -->
+  <button
+    type="button"
+    id="ai-fab"
+    class="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-30 flex items-center gap-2 px-4 py-3 rounded-full bg-gradient-to-r from-[#F97316] to-[#F59E0B] text-white font-bold text-sm shadow-lg shadow-orange-500/30 hover:shadow-xl hover:shadow-orange-500/40 hover:scale-[1.03] active:scale-[0.98] transition-all"
+    aria-label="Open RAI AI Assistant"
+  >
+    <i data-lucide="bot" class="w-5 h-5"></i>
+    <span class="hidden sm:inline">Ask RAI AI</span>
+  </button>
+
+  <!-- ======================================================================
+       MODAL 1: QR CODE SCANNER (`html5-qrcode`)
+       ====================================================================== -->
+  <div
+    id="modal-qr-scanner"
+    class="rai-modal hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="qr-modal-title"
+  >
+    <div class="rai-modal-panel bg-white rounded-2xl shadow-2xl border border-orange-100 w-full max-w-md overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-orange-50 to-amber-50">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-[#F97316] text-white flex items-center justify-center shadow-sm">
+            <i data-lucide="scan-line" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 id="qr-modal-title" class="text-base font-bold text-slate-900">Scan Equipment QR Label</h3>
+            <p class="text-xs text-slate-500">Locate item or open Borrow Request instantly</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          id="btn-close-qr"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white transition-colors"
+          aria-label="Close QR scanner"
+        >
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="p-5 space-y-4">
+        <div id="qr-scanner-status" class="text-xs font-medium px-3 py-2 rounded-lg border bg-slate-100 text-slate-600 border-slate-200">
+          Initializing camera…
+        </div>
+
+        <select
+          id="qr-camera-select"
+          class="hidden w-full text-xs font-medium rounded-lg border border-slate-200 px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+          aria-label="Select camera"
+        ></select>
+
+        <!-- Camera Live Viewfinder -->
+        <div id="qr-reader" class="w-full"></div>
+
+        <!-- Secondary Options: Upload QR image OR Manual Item ID lookup -->
+        <div class="grid grid-cols-1 gap-3 pt-1 border-t border-slate-100">
+          <label class="flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-dashed border-orange-300 bg-orange-50/50 text-xs font-semibold text-[#EA580C] hover:bg-orange-50 cursor-pointer transition-colors">
+            <i data-lucide="image-up" class="w-4 h-4"></i>
+            <span>Scan from QR Image File</span>
+            <input type="file" id="qr-file-input" accept="image/*" class="hidden" />
+          </label>
+
+          <form id="qr-manual-form" class="flex gap-2">
+            <input
+              type="text"
+              id="qr-manual-input"
+              placeholder="Or enter Item ID (e.g. RAI-MCU-001)"
+              class="flex-1 text-xs font-mono-code rounded-xl border border-slate-200 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-[#F97316] uppercase"
+            />
+            <button
+              type="submit"
+              class="btn-rai-primary px-3.5 py-2 rounded-xl text-xs font-bold shrink-0"
+            >
+              Lookup
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 2: BORROW REQUEST MODAL (Dynamic Body)
+       ====================================================================== -->
+  <div
+    id="modal-borrow"
+    class="rai-modal hidden fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-sm overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+  >
+    <div id="modal-borrow-content" class="rai-modal-panel bg-white rounded-2xl shadow-2xl border border-orange-100 w-full max-w-lg my-auto overflow-hidden"></div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 3: STAFF OPERATIONS MODAL (Approve / Return Good / Return Damaged)
+       ====================================================================== -->
+  <div
+    id="modal-action"
+    class="rai-modal hidden fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-sm overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+  >
+    <div id="modal-action-content" class="rai-modal-panel bg-white rounded-2xl shadow-2xl border border-orange-100 w-full max-w-lg my-auto overflow-hidden"></div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 4: IMAGE LIGHTBOX PREVIEW
+       ====================================================================== -->
+  <div
+    id="modal-lightbox"
+    class="rai-modal hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm"
+    role="dialog"
+    aria-modal="true"
+  >
+    <div class="rai-modal-panel relative max-w-4xl w-full flex flex-col items-center gap-3">
+      <div class="w-full flex items-center justify-between text-white px-1">
+        <span id="lightbox-caption" class="text-sm font-semibold truncate">Evidence Photo</span>
+        <div class="flex items-center gap-2">
+          <a
+            id="lightbox-original-link"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold text-white transition"
+          >
+            <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+            <span>Open Original</span>
+          </a>
+          <button
+            type="button"
+            id="btn-close-lightbox"
+            class="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white transition"
+            aria-label="Close image preview"
+          >
+            <i data-lucide="x" class="w-5 h-5"></i>
+          </button>
+        </div>
+      </div>
+      <img
+        id="lightbox-img"
+        src=""
+        alt="Evidence preview"
+        class="max-h-[80vh] w-auto rounded-xl shadow-2xl border border-white/15 bg-slate-900 object-contain"
+      />
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       SLIDE-OVER DRAWER: RAI AI ASSISTANT
+       ====================================================================== -->
+  <div
+    id="ai-drawer-backdrop"
+    class="hidden fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-[2px] transition-opacity"
+  ></div>
+
+  <aside
+    id="ai-drawer"
+    class="is-closed fixed top-0 right-0 bottom-0 z-50 w-full max-w-md bg-white shadow-2xl border-l border-orange-100 flex flex-col"
+    aria-label="RAI AI Assistant"
+  >
+    <!-- Drawer Header -->
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 via-amber-50/70 to-white flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-[#F97316] to-[#F59E0B] text-white flex items-center justify-center shadow-sm shrink-0">
+          <i data-lucide="sparkles" class="w-5 h-5"></i>
+        </div>
+        <div class="min-w-0">
+          <h2 class="text-sm font-extrabold text-slate-900 truncate">RAI Lab AI Assistant</h2>
+          <div id="ai-status-pill" class="mt-0.5"></div>
+        </div>
+      </div>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          id="btn-ai-clear"
+          class="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white transition"
+          title="Clear conversation"
+          aria-label="Clear conversation"
+        >
+          <i data-lucide="trash-2" class="w-4 h-4"></i>
+        </button>
+        <button
+          type="button"
+          id="btn-ai-close"
+          class="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white transition"
+          aria-label="Close AI Assistant"
+        >
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- Offline / Unconfigured Indicator Banner -->
+    <div id="ai-offline-banner" class="hidden px-4 py-3 bg-amber-50 border-b border-amber-200 text-xs text-amber-900">
+      <div class="flex items-start gap-2.5">
+        <i data-lucide="wifi-off" class="w-4 h-4 text-[#D97706] shrink-0 mt-0.5"></i>
+        <div>
+          <p class="font-bold text-amber-950">Offline / Local LLM Not Connected</p>
+          <p class="text-amber-800 mt-0.5 leading-relaxed">
+            The local RAI LLM gateway is currently disabled or unreachable. All inventory, borrow, return, and dispute features remain 100% operational.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Chat Transcript -->
+    <div id="ai-messages" class="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/70"></div>
+
+    <!-- Suggested Quick Prompts -->
+    <div class="px-4 pt-2.5 pb-2 border-t border-slate-100 bg-white">
+      <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">Quick Prompts</p>
+      <div class="flex gap-1.5 overflow-x-auto no-scrollbar pb-1" id="ai-quick-prompts">
+        <button
+          type="button"
+          data-ai-prompt="Which sensors are available right now?"
+          class="shrink-0 text-xs font-medium px-2.5 py-1.5 rounded-full bg-orange-50 text-[#EA580C] border border-orange-200 hover:bg-orange-100 transition"
+        >
+          Available sensors?
+        </button>
+        <button
+          type="button"
+          data-ai-prompt="What items expire this month?"
+          class="shrink-0 text-xs font-medium px-2.5 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition"
+        >
+          Expiring this month?
+        </button>
+        <button
+          type="button"
+          data-ai-prompt="Which loans are overdue or due tomorrow?"
+          class="shrink-0 text-xs font-medium px-2.5 py-1.5 rounded-full bg-orange-50 text-[#EA580C] border border-orange-200 hover:bg-orange-100 transition"
+        >
+          Overdue &amp; due soon?
+        </button>
+        <button
+          type="button"
+          data-ai-prompt="Summarize open damage disputes and restricted users."
+          class="shrink-0 text-xs font-medium px-2.5 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition"
+        >
+          Open disputes?
+        </button>
+      </div>
+    </div>
+
+    <!-- Prompt Input Bar -->
+    <form id="ai-chat-form" class="p-3 border-t border-slate-200 bg-white flex items-end gap-2">
+      <textarea
+        id="ai-chat-input"
+        rows="1"
+        placeholder="Ask about stock, bins, expiry, or loans…"
+        class="flex-1 resize-none rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316] focus:border-transparent max-h-28"
+      ></textarea>
+      <button
+        type="submit"
+        id="btn-ai-send"
+        class="btn-rai-primary p-2.5 rounded-xl shrink-0"
+        aria-label="Send message"
+      >
+        <i data-lucide="send" class="w-4 h-4"></i>
+      </button>
+    </form>
+  </aside>
+
+  <!-- Toast Notification Stack -->
+  <div
+    id="toast-container"
+    class="fixed top-20 right-3 sm:right-5 z-50 flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm pointer-events-none"
+    aria-live="polite"
+  ></div>
+
+  <!-- Helpful warning if opened via file:// instead of Live Server -->
+  <script>
+    if (window.location.protocol === 'file:') {
+      document.addEventListener('DOMContentLoaded', function () {
+        var main = document.getElementById('main-content');
+        if (main) {
+          main.innerHTML =
+            '<div class="max-w-lg mx-auto my-12 p-6 bg-amber-50 border border-amber-300 rounded-2xl text-amber-950 shadow-sm">' +
+            '<h2 class="text-lg font-bold mb-2">Open via Live Server</h2>' +
+            '<p class="text-sm leading-relaxed">This app uses modular ES6 JavaScript (<code class="font-mono bg-amber-100 px-1.5 py-0.5 rounded">type="module"</code>). Browsers block ES modules over <code class="font-mono bg-amber-100 px-1.5 py-0.5 rounded">file://</code>.</p>' +
+            '<p class="text-sm mt-2">Right-click <code class="font-mono bg-amber-100 px-1.5 py-0.5 rounded">index.html</code> in VS Code and select <strong>Open with Live Server</strong> (or run <code class="font-mono bg-amber-100 px-1.5 py-0.5 rounded">npx serve .</code>).</p>' +
+            '</div>';
+        }
+      });
+    }
+  </script>
+
+  <!-- Main ES6 Application Entrypoint -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

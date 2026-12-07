@@ -1,0 +1,280 @@
+/* ==========================================================================
+ * RAI Inventory Web App — Custom Styles & Micro-Interactions
+ * Brand Palette: Primary Orange (#F97316) & Yellow/Amber (#F59E0B)
+ * ========================================================================== */
+
+:root {
+  --rai-orange: #F97316;
+  --rai-orange-dark: #EA580C;
+  --rai-orange-light: #FFF7ED;
+  --rai-amber: #F59E0B;
+  --rai-amber-dark: #D97706;
+  --rai-amber-light: #FFFBEB;
+  --rai-ink: #0F172A;
+  --rai-surface: #FFFDFB;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-tap-highlight-color: rgba(249, 115, 22, 0.14);
+}
+
+body {
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: #FAF9F7;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(249, 115, 22, 0.06) 0px, transparent 42%),
+    radial-gradient(at 100% 0%, rgba(245, 158, 11, 0.06) 0px, transparent 38%);
+  background-attachment: fixed;
+  color: var(--rai-ink);
+}
+
+.font-mono-code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #FB923C;
+}
+
+/* Hide horizontal scrollbar on filter chips while keeping swipeable */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Top brand gradient stripe */
+.rai-brand-stripe {
+  background: linear-gradient(90deg, #F59E0B 0%, #F97316 55%, #EA580C 100%);
+}
+
+/* Primary orange-to-amber gradient button / badge */
+.btn-rai-primary {
+  background: linear-gradient(135deg, #F97316 0%, #EA580C 100%);
+  color: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(234, 88, 12, 0.25), 0 4px 12px -2px rgba(249, 115, 22, 0.28);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+
+.btn-rai-primary:hover:not(:disabled) {
+  filter: brightness(1.04);
+  box-shadow: 0 2px 4px rgba(234, 88, 12, 0.3), 0 8px 18px -4px rgba(249, 115, 22, 0.38);
+}
+
+.btn-rai-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-rai-primary:disabled {
+  background: #E2E8F0;
+  color: #94A3B8;
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.btn-rai-amber {
+  background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%);
+  color: #FFFFFF;
+  box-shadow: 0 2px 8px -2px rgba(245, 158, 11, 0.35);
+  transition: transform 0.15s ease, filter 0.15s ease;
+}
+
+.btn-rai-amber:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+/* Desktop navigation tab indicator */
+.nav-tab-btn {
+  position: relative;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.nav-tab-btn.is-active {
+  color: #EA580C;
+  background-color: #FFF7ED;
+}
+
+.nav-tab-btn.is-active::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: -10px;
+  height: 3px;
+  border-radius: 9999px 9999px 0 0;
+  background: linear-gradient(90deg, #F97316, #F59E0B);
+}
+
+/* Mobile bottom nav active highlight */
+.mobile-nav-btn.is-active {
+  color: #EA580C;
+}
+
+.mobile-nav-btn.is-active .mobile-nav-pill {
+  background-color: #FFEDD5;
+  color: #EA580C;
+}
+
+/* KPI card hover elevation */
+.kpi-card {
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -8px rgba(15, 23, 42, 0.1);
+}
+
+/* Inventory card transitions */
+.inventory-card {
+  transition: transform 0.16s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.inventory-card:hover {
+  transform: translateY(-2px);
+  border-color: #FDBA74;
+  box-shadow: 0 12px 28px -10px rgba(249, 115, 22, 0.15);
+}
+
+/* Toast notifications */
+@keyframes toastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(24px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes toastFadeOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px) scale(0.96);
+  }
+}
+
+.rai-toast {
+  animation: toastSlideIn 0.24s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.rai-toast.is-leaving {
+  animation: toastFadeOut 0.22s ease forwards;
+}
+
+/* Modal pop-in animation */
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.rai-modal-panel {
+  animation: modalPop 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Slide-over AI Drawer transitions */
+#ai-drawer {
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+#ai-drawer.is-closed {
+  transform: translateX(100%);
+}
+
+#ai-drawer.is-open {
+  transform: translateX(0);
+}
+
+/* Subtle pulsing status dot */
+@keyframes softPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.88); }
+}
+
+.animate-soft-pulse {
+  animation: softPulse 2s ease-in-out infinite;
+}
+
+/* Typing dots for AI Assistant */
+@keyframes typingBounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: 0.4; }
+  40% { transform: translateY(-4px); opacity: 1; }
+}
+
+.typing-dot {
+  animation: typingBounce 1.2s infinite ease-in-out;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.15s; }
+.typing-dot:nth-child(3) { animation-delay: 0.3s; }
+
+/* QR reader container styling */
+#qr-reader {
+  border-radius: 0.75rem;
+  overflow: hidden;
+  background-color: #0F172A;
+  min-height: 240px;
+}
+
+#qr-reader video {
+  border-radius: 0.75rem;
+  object-fit: cover !important;
+}
+
+/* Safe bottom padding on mobile for bottom nav bar */
+@media (max-width: 767px) {
+  main {
+    padding-bottom: 5.5rem;
+  }
+}
+
+/* Print stylesheet for clean lab reports & dispute records */
+@media print {
+  header,
+  #mobile-bottom-nav,
+  #ai-fab,
+  #ai-drawer,
+  #ai-drawer-backdrop,
+  #toast-container,
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  main {
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}
