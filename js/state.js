@@ -29,6 +29,15 @@ export const state = {
     llm_enabled: false,
   },
 
+  // Runtime auth configuration (fetched from Sheet Config tab via ?action=auth_config)
+  authConfig: {
+    loaded: false,
+    require_auth: false,
+    demo_mode: true,
+    google_client_id: '',
+    allowed_email_domain: 'rai.edu',
+  },
+
   // Runtime & connection state
   isLoading: true,
   isSyncing: false,
@@ -37,7 +46,8 @@ export const state = {
   lastError: null,
 
   // Auth & Navigation
-  activeUser: null,
+  authUser: null,   // Real Google-authenticated user from verify_session / get_dashboard
+  activeUser: null, // Active persona (locked to authUser when demo_mode is false)
   activeTab: 'dashboard', // 'dashboard' | 'inventory' | 'loans' | 'disputes'
 
   // Inventory filters
@@ -485,10 +495,24 @@ export function normalizeSnapshot(data) {
   };
 
   const public_config = {
-    allowed_email_domain: String(data.public_config?.allowed_email_domain || 'rai.edu'),
+    allowed_email_domain: String(
+      data.public_config?.allowed_email_domain ??
+        state.authConfig.allowed_email_domain ??
+        'rai.edu'
+    ),
     default_loan_days: parseNumber(data.public_config?.default_loan_days, 7),
     llm_enabled: parseBool(data.public_config?.llm_enabled),
   };
+
+  if (data.public_config?.require_auth !== undefined) {
+    state.authConfig.require_auth = parseBool(data.public_config.require_auth);
+  }
+  if (data.public_config?.demo_mode !== undefined) {
+    state.authConfig.demo_mode = parseBool(data.public_config.demo_mode);
+  }
+  if (data.public_config?.allowed_email_domain !== undefined) {
+    state.authConfig.allowed_email_domain = String(data.public_config.allowed_email_domain || '').trim();
+  }
 
   state.generated_at = data.generated_at || new Date().toISOString();
   state.inventory = inventory;
@@ -498,10 +522,64 @@ export function normalizeSnapshot(data) {
   state.kpis = kpis;
   state.public_config = public_config;
 
-  // Keep activeUser fresh with latest standing/role from backend Users tab
-  if (state.activeUser) {
+  // Keep authenticated Google user synchronized with backend auth_user / Users tab
+  const serverAuthUser = data.auth_user || data.user || null;
+  if (serverAuthUser && serverAuthUser.email) {
+    const email = String(serverAuthUser.email).trim();
+    const matchedRoster = getUserByEmail(email);
+    state.authUser = {
+      ...(matchedRoster || {}),
+      ...serverAuthUser,
+      email,
+      full_name: String(
+        serverAuthUser.full_name ||
+          serverAuthUser.name ||
+          matchedRoster?.full_name ||
+          state.authUser?.full_name ||
+          email
+      ).trim(),
+      student_or_staff_id: String(
+        getUserIdField(serverAuthUser) ||
+          matchedRoster?.student_or_staff_id ||
+          state.authUser?.student_or_staff_id ||
+          ''
+      ).trim(),
+      role: String(
+        serverAuthUser.role || matchedRoster?.role || state.authUser?.role || 'Student'
+      ).trim(),
+      standing: String(
+        serverAuthUser.standing || matchedRoster?.standing || state.authUser?.standing || 'Good'
+      ).trim(),
+      picture: String(serverAuthUser.picture || state.authUser?.picture || '').trim(),
+    };
+  } else if (state.authUser?.email) {
+    const matchedRoster = getUserByEmail(state.authUser.email);
+    if (matchedRoster) {
+      state.authUser = {
+        ...state.authUser,
+        ...matchedRoster,
+        picture: state.authUser.picture || '',
+      };
+    }
+  }
+
+  // Enforce activeUser locking when demo_mode is disabled
+  if (!state.authConfig.demo_mode) {
+    if (state.authUser) {
+      state.activeUser = state.authUser;
+    }
+  } else if (state.activeUser) {
     const refreshed = getUserByEmail(state.activeUser.email);
-    if (refreshed) state.activeUser = refreshed;
+    if (refreshed) {
+      state.activeUser = {
+        ...refreshed,
+        picture:
+          state.authUser &&
+          refreshed.email.toLowerCase() === state.authUser.email.toLowerCase()
+            ? state.authUser.picture || ''
+            : '',
+      };
+    }
   }
 }
 

@@ -7,3 +7,14 @@ AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY
 Web app
 URL
 https://script.google.com/macros/s/AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY/exec
+
+
+Version 2 on Dec 8, 2026, 4:47 PM
+Deployment ID
+AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY
+Web app
+URL
+https://script.google.com/macros/s/AKfycbzdZZH_Jr-EAAXErJcooau7kiNi139CtAT_mXNaeIsK_upbCWebsRvCsCL5PELoMPcY/exec
+Library
+URL
+https://script.google.com/macros/library/d/1M77_ozcn8ahD7z0q_zmymUbifYLYO_fUZoUjOycvR8xiPWaU_OelbBjp/2

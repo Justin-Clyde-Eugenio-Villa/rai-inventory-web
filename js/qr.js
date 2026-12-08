@@ -187,9 +187,10 @@ export async function closeQrModal() {
   if (modal) {
     modal.classList.add('hidden');
   }
-  // Only re-enable body scroll if no other modal is open
+  // Only re-enable body scroll if no other modal or login overlay is open
   const anyOtherOpen = document.querySelector('.rai-modal:not(.hidden)');
-  if (!anyOtherOpen) {
+  const loginOpen = !document.getElementById('auth-login-overlay')?.classList.contains('hidden');
+  if (!anyOtherOpen && !loginOpen) {
     document.body.classList.remove('overflow-hidden');
   }
 }

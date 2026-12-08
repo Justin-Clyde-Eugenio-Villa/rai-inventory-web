@@ -10,13 +10,32 @@
  */
 
 import { CONFIG, isAppsScriptConfigured } from './config.js';
-import { getTodayMidnight, toYmd, getDefaultDueDate, isStaffRole } from './state.js';
+import { state, getTodayMidnight, toYmd, getDefaultDueDate, isStaffRole } from './state.js';
+
+export const ID_TOKEN_STORAGE_KEY = 'rai_id_token';
+
+let onAuthErrorCallback = null;
+
+/**
+ * Registers a global handler invoked whenever any backend response returns `auth_error: true`.
+ */
+export function setAuthErrorHandler(handler) {
+  onAuthErrorCallback = typeof handler === 'function' ? handler : null;
+}
+
+export function getStoredIdToken() {
+  try {
+    return sessionStorage.getItem(ID_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
 
 /* =========================================================================
  * Core HTTP Transport
  * ========================================================================= */
 
-async function fetchWithTimeout(url, options = {}) {
+async function fetchWithTimeout(url, options = {}, { skipAuthErrorHandler = false } = {}) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), CONFIG.REQUEST_TIMEOUT_MS);
 
@@ -37,6 +56,16 @@ async function fetchWithTimeout(url, options = {}) {
       );
     }
 
+    if (json.auth_error === true) {
+      const authErr = new Error(json.error || 'Session expired — please sign in again');
+      authErr.authError = true;
+      authErr.payload = json;
+      if (!skipAuthErrorHandler && onAuthErrorCallback) {
+        onAuthErrorCallback(authErr);
+      }
+      throw authErr;
+    }
+
     if (!response.ok && json.ok !== false) {
       throw new Error(json.error || `HTTP ${response.status}: Request failed`);
     }
@@ -55,7 +84,7 @@ async function fetchWithTimeout(url, options = {}) {
   }
 }
 
-async function apiGet(params = {}) {
+async function apiGet(params = {}, fetchOpts = {}) {
   const baseUrl = CONFIG.APPS_SCRIPT_URL.trim();
   const url = new URL(baseUrl);
   Object.entries(params).forEach(([k, v]) => {
@@ -63,19 +92,33 @@ async function apiGet(params = {}) {
       url.searchParams.set(k, String(v));
     }
   });
-  return fetchWithTimeout(url.toString(), { method: 'GET' });
+  return fetchWithTimeout(url.toString(), { method: 'GET' }, fetchOpts);
 }
 
-async function apiPost(payload) {
+async function apiPost(payload, fetchOpts = {}) {
   const baseUrl = CONFIG.APPS_SCRIPT_URL.trim();
-  return fetchWithTimeout(baseUrl, {
-    method: 'POST',
-    // REQUIRED by Google Apps Script to avoid CORS preflight OPTIONS failure
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
+  const bodyPayload = { ...payload };
+
+  // Automatically attach stored Google ID token to every POST request when available
+  if (bodyPayload.id_token === undefined) {
+    const token = getStoredIdToken();
+    if (token) {
+      bodyPayload.id_token = token;
+    }
+  }
+
+  return fetchWithTimeout(
+    baseUrl,
+    {
+      method: 'POST',
+      // REQUIRED by Google Apps Script to avoid CORS preflight OPTIONS failure
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(bodyPayload),
     },
-    body: JSON.stringify(payload),
-  });
+    fetchOpts
+  );
 }
 
 /* =========================================================================
@@ -675,6 +718,36 @@ async function handlePreviewMutation(action, payload) {
  * Public API Endpoints
  * ========================================================================= */
 
+export async function fetchAuthConfig() {
+  if (!isAppsScriptConfigured()) {
+    return {
+      ok: true,
+      require_auth: false,
+      demo_mode: true,
+      google_client_id: '',
+      allowed_email_domain: 'rai.edu',
+      preview_mode: true,
+    };
+  }
+  return apiGet({ action: 'auth_config' }, { skipAuthErrorHandler: true });
+}
+
+export async function verifySession(idToken) {
+  if (!isAppsScriptConfigured()) {
+    return {
+      ok: true,
+      auth_user: initPreviewDb().users[0],
+    };
+  }
+  return apiPost(
+    {
+      action: 'verify_session',
+      id_token: idToken,
+    },
+    { skipAuthErrorHandler: true }
+  );
+}
+
 export async function checkHealth() {
   if (!isAppsScriptConfigured()) {
     return {
@@ -692,6 +765,15 @@ export async function fetchDashboard(refresh = false) {
     await new Promise((r) => setTimeout(r, 250));
     return buildPreviewSnapshot();
   }
+
+  if (state.authConfig.require_auth) {
+    return apiPost({
+      action: 'get_dashboard',
+      id_token: getStoredIdToken(),
+      refresh: Boolean(refresh),
+    });
+  }
+
   return apiGet({
     action: 'dashboard',
     refresh: refresh ? '1' : undefined,

@@ -28,6 +28,8 @@ import {
   getActionableAlerts,
 } from './state.js';
 import {
+  fetchAuthConfig,
+  verifySession,
   fetchDashboard,
   requestBorrow,
   approveBorrow,
@@ -37,11 +39,19 @@ import {
   uploadPhoto,
   askLlm,
   compressImageFile,
+  setAuthErrorHandler,
 } from './api.js';
 import {
+  applyAuthConfig,
+  saveIdToken,
+  hasStoredIdToken,
+  clearAuthSession,
+  setAuthUserFromVerification,
+  hydrateAuthUserFromSession,
   initializeAuth,
   switchDemoUser,
-  mountGoogleSignIn,
+  renderGoogleLoginButton,
+  disableGoogleAutoSelect,
   signOut,
   getRoleBadgeClasses,
   getStandingBadgeClasses,
@@ -208,6 +218,229 @@ function previewSuffix() {
 }
 
 /* =========================================================================
+ * Authentication Overlay & Startup Bootstrap
+ * ========================================================================= */
+
+let sessionExpiryInFlight = false;
+
+function setLoginError(message = '') {
+  const box = document.getElementById('login-error-box');
+  const textEl = document.getElementById('login-error-text');
+  if (!box || !textEl) return;
+  if (message) {
+    textEl.textContent = message;
+    box.classList.remove('hidden');
+  } else {
+    textEl.textContent = '';
+    box.classList.add('hidden');
+  }
+}
+
+function setLoginVerifying(isVerifying, label = 'Verifying your session…') {
+  const btnWrap = document.getElementById('login-btn-wrapper');
+  const verifyBox = document.getElementById('login-verifying-box');
+  const verifyText = document.getElementById('login-verifying-text');
+  if (verifyText) verifyText.textContent = label;
+  if (btnWrap) btnWrap.classList.toggle('hidden', isVerifying);
+  if (verifyBox) verifyBox.classList.toggle('hidden', !isVerifying);
+}
+
+function showLoginOverlay({ errorMessage = '' } = {}) {
+  const overlay = document.getElementById('auth-login-overlay');
+  if (!overlay) return;
+
+  // Populate branding dynamically from CONFIG
+  const logoEl = document.getElementById('login-brand-logo');
+  const appNameEl = document.getElementById('login-app-name');
+  const deptNameEl = document.getElementById('login-dept-name');
+  if (logoEl) {
+    logoEl.src = CONFIG.LOGO_PATH;
+    logoEl.alt = `${CONFIG.DEPARTMENT_NAME} Logo`;
+  }
+  if (appNameEl) appNameEl.textContent = CONFIG.APP_NAME;
+  if (deptNameEl) deptNameEl.textContent = CONFIG.DEPARTMENT_NAME;
+
+  // Domain guidance & demo mode indicator from backend auth_config
+  const domainText = document.getElementById('login-domain-text');
+  const domain = state.authConfig.allowed_email_domain;
+  if (domainText) {
+    domainText.textContent = domain
+      ? `Sign in with your @${domain} Google account`
+      : 'Sign in with your authorized Google account';
+  }
+
+  const demoBadge = document.getElementById('login-demo-badge');
+  if (demoBadge) {
+    demoBadge.classList.toggle('hidden', !state.authConfig.demo_mode);
+  }
+
+  setLoginVerifying(false);
+  setLoginError(errorMessage);
+
+  overlay.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
+
+  const btnSlot = document.getElementById('login-google-btn-slot');
+  if (btnSlot) {
+    renderGoogleLoginButton(btnSlot, {
+      clientId: state.authConfig.google_client_id,
+      onCredential: handleGoogleCredential,
+      onError: (err) => {
+        setLoginVerifying(false);
+        setLoginError(err?.message || 'Unable to initialize Google Sign-In.');
+      },
+    });
+  }
+}
+
+function hideLoginOverlay() {
+  const overlay = document.getElementById('auth-login-overlay');
+  if (overlay) {
+    overlay.classList.add('hidden');
+  }
+  const anyModalOpen = document.querySelector('.rai-modal:not(.hidden)');
+  if (!anyModalOpen) {
+    document.body.classList.remove('overflow-hidden');
+  }
+}
+
+async function handleGoogleCredential(credential) {
+  if (!credential) {
+    setLoginError('Google Sign-In did not return a credential. Please try again.');
+    return;
+  }
+
+  saveIdToken(credential);
+  setLoginError('');
+  setLoginVerifying(true, 'Verifying your RAI account…');
+
+  try {
+    const res = await verifySession(credential);
+    const verifiedUser = setAuthUserFromVerification(res, credential);
+
+    setLoginVerifying(true, 'Loading lab inventory…');
+    const loaded = await loadDashboard({ refresh: false, silent: true });
+    if (!loaded) {
+      // If loadDashboard triggered auth_error, overlay is already showing expired message
+      return;
+    }
+
+    hideLoginOverlay();
+    showToast(
+      `Signed in as ${verifiedUser.full_name || verifiedUser.email}`,
+      'success',
+      3500
+    );
+  } catch (err) {
+    clearAuthSession();
+    disableGoogleAutoSelect();
+    setLoginVerifying(false);
+    setLoginError(err?.message || 'Access denied. Please use an authorized Google account.');
+  }
+}
+
+function handleSessionExpired() {
+  if (sessionExpiryInFlight) return;
+  sessionExpiryInFlight = true;
+
+  try {
+    demoMenuOpen = false;
+    clearAuthSession();
+    destroyAllCharts();
+    closeModal('modal-borrow');
+    closeModal('modal-action');
+    closeModal('modal-lightbox');
+    closeQrModal();
+    closeAiDrawer();
+    renderAuthHeader();
+    showLoginOverlay({
+      errorMessage: 'Session expired — please sign in again',
+    });
+  } finally {
+    setTimeout(() => {
+      sessionExpiryInFlight = false;
+    }, 300);
+  }
+}
+
+function handleSignOut() {
+  demoMenuOpen = false;
+  signOut();
+  destroyAllCharts();
+  closeModal('modal-borrow');
+  closeModal('modal-action');
+  closeModal('modal-lightbox');
+  closeQrModal();
+  closeAiDrawer();
+  renderAuthHeader();
+  renderGlobalBanners();
+  showLoginOverlay({ errorMessage: '' });
+  showToast('Signed out successfully.', 'info', 3000);
+}
+
+async function bootstrapApp() {
+  state.isPreviewMode = !isAppsScriptConfigured();
+  state.isLoading = true;
+  state.lastError = null;
+  updateRefreshSpinner(true);
+
+  try {
+    const authCfg = await fetchAuthConfig();
+    applyAuthConfig(authCfg);
+
+    if (state.authConfig.require_auth) {
+      if (!hasStoredIdToken()) {
+        state.isLoading = false;
+        renderAuthHeader();
+        renderGlobalBanners();
+        renderFooterSync();
+        showLoginOverlay({ errorMessage: '' });
+        return;
+      }
+
+      // Existing sessionStorage token found — restore cached user and load via POST get_dashboard
+      hydrateAuthUserFromSession();
+      hideLoginOverlay();
+      await loadDashboard({ refresh: false });
+      return;
+    }
+
+    // Open access (require_auth === false): load via GET ?action=dashboard
+    hideLoginOverlay();
+    await loadDashboard({ refresh: false });
+  } catch (err) {
+    state.isLoading = false;
+    state.apiOnline = false;
+    state.lastError = err?.message || 'Failed to read backend authentication configuration.';
+    renderAll();
+    const main = document.getElementById('main-content');
+    if (main) {
+      main.innerHTML = `
+        <div class="max-w-lg mx-auto my-12 p-6 bg-white rounded-2xl border border-red-200 shadow-sm text-center space-y-3">
+          <div class="w-12 h-12 mx-auto rounded-2xl bg-red-50 text-red-600 flex items-center justify-center">
+            <i data-lucide="wifi-off" class="w-6 h-6"></i>
+          </div>
+          <h2 class="text-base font-extrabold text-slate-900">Unable to Connect to Backend</h2>
+          <p class="text-xs sm:text-sm text-slate-600">${escapeHtml(state.lastError)}</p>
+          <button
+            type="button"
+            data-action="retry-sync"
+            class="btn-rai-primary px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold"
+          >
+            Retry Connection
+          </button>
+        </div>
+      `;
+      refreshIcons();
+    }
+    showToast(state.lastError, 'error', 6000);
+  } finally {
+    updateRefreshSpinner(false);
+  }
+}
+
+/* =========================================================================
  * Data Loading & Synchronization
  * ========================================================================= */
 
@@ -223,7 +456,9 @@ async function loadDashboard({ refresh = false, silent = false } = {}) {
     state.apiOnline = true;
     state.isLoading = false;
 
-    if (!state.activeUser && state.users.length > 0) {
+    if (!state.authConfig.demo_mode) {
+      initializeAuth();
+    } else if (!state.activeUser && (state.users.length > 0 || state.authUser)) {
       initializeAuth();
     }
 
@@ -240,12 +475,17 @@ async function loadDashboard({ refresh = false, silent = false } = {}) {
         2600
       );
     }
+    return true;
   } catch (err) {
     state.isLoading = false;
+    if (err?.authError) {
+      return false;
+    }
     state.apiOnline = false;
     state.lastError = err?.message || 'Failed to load inventory dashboard.';
     renderAll();
     showToast(state.lastError, 'error', 6000);
+    return false;
   } finally {
     state.isSyncing = false;
     updateRefreshSpinner(false);
@@ -348,46 +588,115 @@ function updateBadge(id, count) {
 }
 
 /* =========================================================================
- * Header Account Switcher (Demo Mode + Google OAuth Ready)
+ * Header Account Controls (Runtime demo_mode + Google Auth Badge & Sign Out)
  * ========================================================================= */
 
 let demoMenuOpen = false;
+
+function renderGoogleAccountChip(authUser, { compact = false } = {}) {
+  if (!authUser) return '';
+  const pic = sanitizeUrl(authUser.picture || '');
+  const displayName = authUser.full_name || authUser.email;
+  const restricted = !state.authConfig.demo_mode && authUser.standing && authUser.standing !== 'Good';
+
+  const avatarHtml = pic
+    ? `<img
+        src="${escapeHtml(pic)}"
+        alt="${escapeHtml(displayName)}"
+        referrerpolicy="no-referrer"
+        data-avatar-fallback="${escapeHtml(getInitials(displayName))}"
+        class="w-7 h-7 rounded-full object-cover border border-orange-200 shrink-0 bg-orange-50"
+      />`
+    : `<div class="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-extrabold shrink-0 ${
+        restricted
+          ? 'bg-red-600 text-white'
+          : 'bg-gradient-to-br from-[#F97316] to-[#F59E0B] text-white'
+      }">
+        ${escapeHtml(getInitials(displayName))}
+      </div>`;
+
+  if (compact) {
+    // Compact Google badge shown alongside Demo Account Switcher
+    return `
+      <div
+        class="hidden md:flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full bg-orange-50/80 border border-orange-200/90"
+        title="Signed in via Google: ${escapeHtml(displayName)} (${escapeHtml(authUser.email)})"
+      >
+        ${avatarHtml}
+        <div class="hidden xl:flex flex-col leading-tight max-w-[125px]">
+          <span class="text-[11px] font-bold text-slate-800 truncate">${escapeHtml(displayName)}</span>
+          <span class="text-[10px] font-mono-code text-slate-500 truncate">${escapeHtml(authUser.email)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  // Primary locked account badge when demo_mode === false
+  return `
+    <div
+      class="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl border ${
+        restricted ? 'border-red-300 bg-red-50/70' : 'border-orange-200/80 bg-white'
+      } shadow-sm"
+      title="${escapeHtml(displayName)} (${escapeHtml(authUser.email)})"
+    >
+      ${avatarHtml}
+      <div class="hidden sm:flex flex-col text-left leading-tight max-w-[145px]">
+        <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(displayName)}</span>
+        <span class="text-[10px] font-semibold ${restricted ? 'text-red-700' : 'text-[#EA580C]'} truncate">
+          ${escapeHtml(authUser.role || 'Member')} · ${escapeHtml(authUser.standing || 'Good')}
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+function renderSignOutButton() {
+  return `
+    <button
+      type="button"
+      id="btn-google-signout"
+      data-action="google-signout"
+      class="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 text-xs font-bold transition-colors shrink-0"
+      title="Sign out of Google account"
+      aria-label="Sign out"
+    >
+      <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+      <span class="hidden lg:inline">Sign Out</span>
+    </button>
+  `;
+}
 
 function renderAuthHeader() {
   const slot = document.getElementById('auth-header-slot');
   if (!slot) return;
 
-  if (CONFIG.AUTH_MODE === 'google_oauth') {
-    if (state.activeUser) {
-      const u = state.activeUser;
+  const { demo_mode, require_auth } = state.authConfig;
+  const authUser = state.authUser;
+
+  // MODE 1: demo_mode === false -> Hide Demo Account Switcher, lock active user to auth_user
+  if (!demo_mode) {
+    const lockedUser = state.activeUser || authUser;
+    if (lockedUser) {
       slot.innerHTML = `
-        <div class="flex items-center gap-2 pl-2 border-l border-slate-200">
-          <div class="hidden sm:block text-right leading-tight">
-            <div class="text-xs font-bold text-slate-900 max-w-[130px] truncate">${escapeHtml(u.full_name)}</div>
-            <div class="text-[10px] font-semibold text-[#EA580C]">${escapeHtml(u.role)} · ${escapeHtml(u.standing)}</div>
-          </div>
-          <button
-            type="button"
-            id="btn-oauth-signout"
-            class="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-            title="Sign out"
-          >
-            Sign Out
-          </button>
+        <div class="flex items-center gap-1.5 sm:gap-2 pl-1.5 border-l border-slate-200">
+          ${renderGoogleAccountChip(lockedUser, { compact: false })}
+          ${require_auth || authUser ? renderSignOutButton() : ''}
         </div>
       `;
-    } else {
+    } else if (require_auth) {
       slot.innerHTML = `
         <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-50 border border-orange-200 text-xs font-bold text-[#EA580C]">
           <i data-lucide="log-in" class="w-3.5 h-3.5"></i>
           <span>Sign In</span>
         </span>
       `;
+    } else {
+      slot.innerHTML = '';
     }
     return;
   }
 
-  // DEMO MODE: Sleek Active Demo Account Switcher
+  // MODE 2: demo_mode === true -> Show Demo Account Switcher (+ compact Google badge & Sign Out when signed in)
   const user = state.activeUser;
   const restricted = user && user.standing !== 'Good';
   const avatarBg = restricted
@@ -397,84 +706,118 @@ function renderAuthHeader() {
       : 'bg-slate-800 text-white';
 
   slot.innerHTML = `
-    <div class="relative">
-      <button
-        type="button"
-        id="btn-demo-switcher"
-        class="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl border ${
-          restricted ? 'border-red-300 bg-red-50/70' : 'border-slate-200 bg-white hover:border-orange-300'
-        } transition-colors shadow-sm"
-        aria-expanded="${demoMenuOpen ? 'true' : 'false'}"
-        aria-haspopup="listbox"
-        title="Switch Active Demo Account"
-      >
-        <div class="w-7 h-7 rounded-lg flex items-center justify-center text-[11px] font-extrabold shrink-0 ${avatarBg}">
-          ${escapeHtml(getInitials(user?.full_name || '?'))}
-        </div>
-        <div class="hidden sm:flex flex-col text-left leading-tight max-w-[140px]">
-          <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(user?.full_name || 'Select Demo User')}</span>
-          <span class="text-[10px] font-semibold ${restricted ? 'text-red-700' : 'text-slate-500'} truncate">
-            ${escapeHtml(user ? `${user.role} · ${user.standing}` : 'Demo Mode')}
-          </span>
-        </div>
-        <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
-      </button>
-
-      <div
-        id="demo-switcher-menu"
-        class="${demoMenuOpen ? '' : 'hidden'} absolute right-0 mt-2 w-80 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-orange-100 overflow-hidden z-50"
-        role="listbox"
-      >
-        <div class="px-4 py-3 bg-gradient-to-r from-orange-50 to-amber-50 border-b border-orange-100">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-extrabold uppercase tracking-wider text-[#EA580C]">Active Demo Account</span>
-            <span class="text-[10px] font-mono-code px-1.5 py-0.5 rounded bg-white border border-orange-200 text-slate-600">AUTH_MODE: demo</span>
+    <div class="flex items-center gap-1.5 sm:gap-2">
+      <!-- Demo Account Switcher Dropdown -->
+      <div class="relative">
+        <button
+          type="button"
+          id="btn-demo-switcher"
+          class="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl border ${
+            restricted ? 'border-red-300 bg-red-50/70' : 'border-slate-200 bg-white hover:border-orange-300'
+          } transition-colors shadow-sm"
+          aria-expanded="${demoMenuOpen ? 'true' : 'false'}"
+          aria-haspopup="listbox"
+          title="Switch Active Demo Account"
+        >
+          <div class="w-7 h-7 rounded-lg flex items-center justify-center text-[11px] font-extrabold shrink-0 ${avatarBg}">
+            ${escapeHtml(getInitials(user?.full_name || '?'))}
           </div>
-          <p class="text-[11px] text-slate-500 mt-0.5">Switch roles instantly to test Student, Staff, TA &amp; Admin flows</p>
-        </div>
+          <div class="hidden sm:flex flex-col text-left leading-tight max-w-[130px]">
+            <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(user?.full_name || 'Select Demo User')}</span>
+            <span class="text-[10px] font-semibold ${restricted ? 'text-red-700' : 'text-slate-500'} truncate">
+              ${escapeHtml(user ? `${user.role} · ${user.standing}` : 'Demo Mode')}
+            </span>
+          </div>
+          <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
+        </button>
 
-        <div class="max-h-72 overflow-y-auto divide-y divide-slate-100">
+        <div
+          id="demo-switcher-menu"
+          class="${demoMenuOpen ? '' : 'hidden'} absolute right-0 mt-2 w-80 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-orange-100 overflow-hidden z-50"
+          role="listbox"
+        >
+          <div class="px-4 py-3 bg-gradient-to-r from-orange-50 to-amber-50 border-b border-orange-100">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-extrabold uppercase tracking-wider text-[#EA580C]">Active Demo Account</span>
+              <span class="text-[10px] font-mono-code px-1.5 py-0.5 rounded bg-white border border-orange-200 text-slate-600">DEMO MODE</span>
+            </div>
+            <p class="text-[11px] text-slate-500 mt-0.5">Switch roles instantly to test Student, Staff, TA &amp; Admin flows</p>
+          </div>
+
+          <div class="max-h-72 overflow-y-auto divide-y divide-slate-100">
+            ${
+              state.users.length === 0
+                ? `<div class="p-4 text-xs text-slate-500 text-center">No users loaded from Users tab yet.</div>`
+                : state.users
+                    .map((u) => {
+                      const isSelected = user && u.email.toLowerCase() === user.email.toLowerCase();
+                      return `
+                        <button
+                          type="button"
+                          data-switch-user="${escapeHtml(u.email)}"
+                          class="w-full text-left px-4 py-2.5 hover:bg-orange-50/70 transition-colors flex items-center justify-between gap-2 ${
+                            isSelected ? 'bg-orange-50/90' : ''
+                          }"
+                        >
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5">
+                              <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(u.full_name)}</span>
+                              ${
+                                isSelected
+                                  ? `<i data-lucide="check" class="w-3.5 h-3.5 text-[#F97316] shrink-0"></i>`
+                                  : ''
+                              }
+                            </div>
+                            <div class="text-[11px] text-slate-500 font-mono-code truncate">${escapeHtml(u.email)}</div>
+                            <div class="flex flex-wrap items-center gap-1.5 mt-1">
+                              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${getRoleBadgeClasses(u.role)}">${escapeHtml(u.role)}</span>
+                              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${getStandingBadgeClasses(u.standing)}">${escapeHtml(u.standing)}</span>
+                              ${
+                                u.student_or_staff_id
+                                  ? `<span class="text-[10px] font-mono-code text-slate-400">${escapeHtml(u.student_or_staff_id)}</span>`
+                                  : ''
+                              }
+                            </div>
+                          </div>
+                        </button>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+
           ${
-            state.users.length === 0
-              ? `<div class="p-4 text-xs text-slate-500 text-center">No users loaded from Users tab yet.</div>`
-              : state.users
-                  .map((u) => {
-                    const isSelected = user && u.email.toLowerCase() === user.email.toLowerCase();
-                    return `
-                      <button
-                        type="button"
-                        data-switch-user="${escapeHtml(u.email)}"
-                        class="w-full text-left px-4 py-2.5 hover:bg-orange-50/70 transition-colors flex items-center justify-between gap-2 ${
-                          isSelected ? 'bg-orange-50/90' : ''
-                        }"
-                      >
-                        <div class="min-w-0">
-                          <div class="flex items-center gap-1.5">
-                            <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(u.full_name)}</span>
-                            ${
-                              isSelected
-                                ? `<i data-lucide="check" class="w-3.5 h-3.5 text-[#F97316] shrink-0"></i>`
-                                : ''
-                            }
-                          </div>
-                          <div class="text-[11px] text-slate-500 font-mono-code truncate">${escapeHtml(u.email)}</div>
-                          <div class="flex flex-wrap items-center gap-1.5 mt-1">
-                            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${getRoleBadgeClasses(u.role)}">${escapeHtml(u.role)}</span>
-                            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${getStandingBadgeClasses(u.standing)}">${escapeHtml(u.standing)}</span>
-                            ${
-                              u.student_or_staff_id
-                                ? `<span class="text-[10px] font-mono-code text-slate-400">${escapeHtml(u.student_or_staff_id)}</span>`
-                                : ''
-                            }
-                          </div>
-                        </div>
-                      </button>
-                    `;
-                  })
-                  .join('')
+            authUser
+              ? `
+                <div class="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Google Session</div>
+                    <div class="text-[11px] font-mono-code text-slate-700 truncate">${escapeHtml(authUser.email)}</div>
+                  </div>
+                  <button
+                    type="button"
+                    data-action="google-signout"
+                    class="px-2.5 py-1 rounded-lg border border-red-200 bg-white text-[11px] font-bold text-red-600 hover:bg-red-50 shrink-0"
+                  >
+                    Sign Out
+                  </button>
+                </div>
+              `
+              : ''
           }
         </div>
       </div>
+
+      ${
+        authUser
+          ? `
+            <div class="flex items-center gap-1.5 pl-1.5 border-l border-slate-200">
+              ${renderGoogleAccountChip(authUser, { compact: true })}
+              ${renderSignOutButton()}
+            </div>
+          `
+          : ''
+      }
     </div>
   `;
 }
@@ -568,34 +911,7 @@ function renderGlobalBanners() {
     `);
   }
 
-  if (CONFIG.AUTH_MODE === 'google_oauth' && !state.activeUser && !state.isLoading) {
-    banners.push(`
-      <div class="p-5 rounded-2xl bg-white border border-orange-200 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div>
-          <h3 class="text-base font-extrabold text-slate-900">Sign in with your @${escapeHtml(state.public_config.allowed_email_domain)} account</h3>
-          <p class="text-xs sm:text-sm text-slate-600 mt-0.5">Authenticate with Google Identity Services to request equipment or manage lab operations.</p>
-        </div>
-        <div id="google-signin-button-slot" class="shrink-0"></div>
-      </div>
-    `);
-  }
-
   container.innerHTML = banners.join('');
-
-  if (CONFIG.AUTH_MODE === 'google_oauth' && !state.activeUser) {
-    const slot = document.getElementById('google-signin-button-slot');
-    if (slot) {
-      mountGoogleSignIn(slot, {
-        onAuthenticated: (user) => {
-          showToast(`Signed in as ${user.full_name} (${user.role})`, 'success');
-          renderAll();
-        },
-        onError: (err) => {
-          showToast(err?.message || 'Google Sign-In failed.', 'error', 6000);
-        },
-      });
-    }
-  }
 }
 
 /* =========================================================================
@@ -1374,6 +1690,7 @@ function bindPhotoUploader(prefix) {
       }
       showToast('Evidence photo compressed and uploaded.', 'success', 2800);
     } catch (err) {
+      if (err?.authError) return;
       const msg = err?.message || 'Drive upload failed.';
       if (badge) {
         badge.className = 'text-[11px] font-bold text-amber-700';
@@ -2790,6 +3107,7 @@ async function handleAiSubmit(questionText) {
       offline: Boolean(res.offline),
     });
   } catch (err) {
+    if (err?.authError) return;
     state.ai.offlineDetected = true;
     renderAiDrawerStatus();
     const msg = err?.message || 'Unable to reach RAI AI gateway.';
@@ -2815,7 +3133,8 @@ function closeModal(modalId) {
   if (!modal) return;
   modal.classList.add('hidden');
   const anyStillOpen = document.querySelector('.rai-modal:not(.hidden)');
-  if (!anyStillOpen) {
+  const loginOpen = !document.getElementById('auth-login-overlay')?.classList.contains('hidden');
+  if (!anyStillOpen && !loginOpen) {
     document.body.classList.remove('overflow-hidden');
   }
 }
@@ -2892,6 +3211,7 @@ async function executeApprove(txId, photoUrl = '', triggerBtn = null) {
     );
     return true;
   } catch (err) {
+    if (err?.authError) return false;
     showToast(err?.message || 'Approval failed.', 'error', 5500);
     return false;
   } finally {
@@ -2904,12 +3224,23 @@ async function executeApprove(txId, photoUrl = '', triggerBtn = null) {
  * ========================================================================= */
 
 function bindGlobalEvents() {
-  // Graceful fallback for broken image thumbnails (Drive preview blocked, etc.)
+  // Graceful fallback for broken image thumbnails & Google avatars
   document.addEventListener(
     'error',
     (e) => {
       const img = e.target;
-      if (!(img instanceof HTMLImageElement) || !img.dataset.imgFallback) return;
+      if (!(img instanceof HTMLImageElement)) return;
+
+      if (img.dataset.avatarFallback) {
+        const circle = document.createElement('div');
+        circle.className =
+          'w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-extrabold shrink-0 bg-gradient-to-br from-[#F97316] to-[#F59E0B] text-white';
+        circle.textContent = img.dataset.avatarFallback;
+        img.replaceWith(circle);
+        return;
+      }
+
+      if (!img.dataset.imgFallback) return;
       const parent = img.parentElement;
       if (!parent) return;
       const fallback = document.createElement('div');
@@ -2926,7 +3257,11 @@ function bindGlobalEvents() {
 
   // Refresh button
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
-    loadDashboard({ refresh: true });
+    if (!state.authConfig.loaded) {
+      bootstrapApp();
+    } else {
+      loadDashboard({ refresh: true });
+    }
   });
 
   // QR Scanner Modal buttons
@@ -3069,11 +3404,9 @@ function bindGlobalEvents() {
       return;
     }
 
-    // Google OAuth Sign Out
-    if (target.closest('#btn-oauth-signout')) {
-      signOut();
-      showToast('Signed out successfully.', 'info');
-      renderAll();
+    // Google Sign Out (header button or dropdown footer)
+    if (target.closest('[data-action="google-signout"]')) {
+      handleSignOut();
       return;
     }
 
@@ -3145,7 +3478,11 @@ function bindGlobalEvents() {
 
     // Retry Sync
     if (target.closest('[data-action="retry-sync"]')) {
-      loadDashboard({ refresh: true });
+      if (!state.authConfig.loaded) {
+        bootstrapApp();
+      } else {
+        loadDashboard({ refresh: true });
+      }
       return;
     }
 
@@ -3298,6 +3635,7 @@ function bindGlobalEvents() {
           5000
         );
       } catch (err) {
+        if (err?.authError) return;
         showToast(err?.message || 'Could not submit borrow request.', 'error', 6000);
       } finally {
         setButtonLoading(submitBtn, false);
@@ -3344,6 +3682,7 @@ function bindGlobalEvents() {
           'success'
         );
       } catch (err) {
+        if (err?.authError) return;
         showToast(err?.message || 'Return failed.', 'error', 5500);
       } finally {
         setButtonLoading(submitBtn, false);
@@ -3390,6 +3729,7 @@ function bindGlobalEvents() {
           setActiveTab('disputes');
         }
       } catch (err) {
+        if (err?.authError) return;
         showToast(err?.message || 'Failed to flag damage.', 'error', 6000);
       } finally {
         setButtonLoading(submitBtn, false);
@@ -3422,6 +3762,7 @@ function bindGlobalEvents() {
           'success'
         );
       } catch (err) {
+        if (err?.authError) return;
         showToast(err?.message || 'Could not submit statement.', 'error', 5500);
       } finally {
         setButtonLoading(submitBtn, false);
@@ -3457,6 +3798,7 @@ function bindGlobalEvents() {
           5500
         );
       } catch (err) {
+        if (err?.authError) return;
         showToast(err?.message || 'Failed to resolve dispute.', 'error', 5500);
       } finally {
         setButtonLoading(submitBtn, false);
@@ -3470,9 +3812,10 @@ function bindGlobalEvents() {
  * ========================================================================= */
 
 function boot() {
+  setAuthErrorHandler(handleSessionExpired);
   bindGlobalEvents();
   refreshIcons();
-  loadDashboard({ refresh: false });
+  bootstrapApp();
 }
 
 if (document.readyState === 'loading') {

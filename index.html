@@ -66,6 +66,7 @@
   <link rel="stylesheet" href="css/styles.css" />
 
   <!-- Third-party Zero-Build CDN Libraries -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
@@ -545,10 +546,119 @@
     </form>
   </aside>
 
+  <!-- ======================================================================
+       BRANDED RAI LOGIN OVERLAY (Google Identity Services)
+       Shown when backend `require_auth` is true and no valid session exists
+       ====================================================================== -->
+  <div
+    id="auth-login-overlay"
+    class="hidden fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#FAF9F7]/95 backdrop-blur-md overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="login-app-name"
+  >
+    <div
+      class="rai-modal-panel w-full max-w-md bg-white rounded-3xl shadow-2xl border border-orange-100 overflow-hidden my-auto"
+    >
+      <!-- Top Brand Gradient Accent -->
+      <div class="rai-brand-stripe h-1.5 w-full"></div>
+
+      <div class="p-6 sm:p-8 space-y-6">
+        <!-- Brand Logo & Titles (populated dynamically from CONFIG) -->
+        <div class="text-center space-y-3">
+          <div class="inline-flex items-center justify-center p-3 rounded-2xl bg-gradient-to-br from-orange-50 via-amber-50/70 to-white border border-orange-100 shadow-sm">
+            <img
+              id="login-brand-logo"
+              src="assets/rai_logo.png"
+              alt="KMITL Robotics &amp; AI"
+              class="h-12 sm:h-14 w-auto object-contain"
+            />
+          </div>
+          <div>
+            <p
+              id="login-dept-name"
+              class="text-xs font-extrabold uppercase tracking-wider text-[#EA580C]"
+            >
+              KMITL Robotics &amp; AI
+            </p>
+            <h1
+              id="login-app-name"
+              class="text-2xl font-extrabold tracking-tight text-slate-900 mt-0.5"
+            >
+              RAI Lab Inventory
+            </h1>
+            <p class="text-xs sm:text-sm text-slate-500 mt-1">
+              Sign in with Google to access lab equipment stock, borrowing, and dispute management.
+            </p>
+          </div>
+        </div>
+
+        <!-- Domain Guidance & Optional Demo Mode Badge -->
+        <div class="flex flex-col items-center gap-2">
+          <div
+            id="login-domain-pill"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-orange-50 border border-orange-200 text-xs font-semibold text-orange-900"
+          >
+            <i data-lucide="shield-check" class="w-3.5 h-3.5 text-[#F97316]"></i>
+            <span id="login-domain-text">Sign in with your authorized Google account</span>
+          </div>
+          <div
+            id="login-demo-badge"
+            class="hidden inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-800"
+          >
+            <i data-lucide="users" class="w-3 h-3 text-[#D97706]"></i>
+            <span>Demo Role Switcher enabled after sign-in</span>
+          </div>
+        </div>
+
+        <!-- Error / Session Expired Alert Box -->
+        <div
+          id="login-error-box"
+          class="hidden p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-900"
+          role="alert"
+        >
+          <div class="flex items-start gap-2.5">
+            <i data-lucide="alert-octagon" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+            <p id="login-error-text" class="font-semibold leading-snug"></p>
+          </div>
+        </div>
+
+        <!-- Google Identity Services Sign-In Button Slot -->
+        <div id="login-btn-wrapper" class="space-y-3">
+          <div
+            id="login-google-btn-slot"
+            class="min-h-[48px] flex items-center justify-center"
+          >
+            <div class="inline-flex items-center gap-2 text-xs font-semibold text-slate-400">
+              <span class="w-4 h-4 border-2 border-[#F97316] border-t-transparent rounded-full animate-spin"></span>
+              <span>Loading Google Sign-In…</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Verifying Session Loading State -->
+        <div
+          id="login-verifying-box"
+          class="hidden flex flex-col items-center justify-center gap-2.5 py-3 text-center"
+        >
+          <div class="w-8 h-8 border-2 border-[#F97316] border-t-transparent rounded-full animate-spin"></div>
+          <p id="login-verifying-text" class="text-xs sm:text-sm font-bold text-slate-700">
+            Verifying your session…
+          </p>
+        </div>
+
+        <!-- Footer Security Note -->
+        <div class="pt-4 border-t border-slate-100 text-center text-[11px] text-slate-400">
+          Protected by Google Identity Services · Session stored in browser tab only
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Stack -->
   <div
     id="toast-container"
-    class="fixed top-20 right-3 sm:right-5 z-50 flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm pointer-events-none"
+    class="fixed top-20 right-3 sm:right-5 z-[70] flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm pointer-events-none"
     aria-live="polite"
   ></div>
 
