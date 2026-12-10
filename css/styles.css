@@ -201,16 +201,19 @@ body {
   animation: modalPop 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Slide-over AI Drawer transitions */
-#ai-drawer {
+/* Slide-over Drawers (AI Assistant & Shopping Cart) */
+#ai-drawer,
+#cart-drawer {
   transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-#ai-drawer.is-closed {
+#ai-drawer.is-closed,
+#cart-drawer.is-closed {
   transform: translateX(100%);
 }
 
-#ai-drawer.is-open {
+#ai-drawer.is-open,
+#cart-drawer.is-open {
   transform: translateX(0);
 }
 
@@ -263,6 +266,8 @@ body {
   #ai-fab,
   #ai-drawer,
   #ai-drawer-backdrop,
+  #cart-drawer,
+  #cart-drawer-backdrop,
   #toast-container,
   .no-print {
     display: none !important;

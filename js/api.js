@@ -1,24 +1,24 @@
 /**
- * RAI Inventory Web App — Google Apps Script API Client & Image Compressor
+ * RAI Inventory Web App — Apps Script v3 API Client & Image Compressor
  * ---------------------------------------------------------------------------
  * CRITICAL CORS RULES (Google Apps Script Web App):
- *  1. POST requests MUST use 'Content-Type': 'text/plain;charset=utf-8' with
- *     JSON.stringify(payload). Never use 'application/json' (triggers blocked
+ *  1. Every POST MUST send 'Content-Type': 'text/plain;charset=utf-8' with
+ *     JSON.stringify(payload). Never use application/json (triggers blocked
  *     CORS preflight OPTIONS).
- *  2. Always keep redirect: 'follow' for Apps Script 302 redirects.
- *  3. After any write mutation, re-fetch dashboard with ?action=dashboard&refresh=1.
+ *  2. Always include `id_token` (when in sessionStorage) AND `act_as_email`
+ *     (when in Demo Mode) automatically on every POST request.
+ *  3. Keep redirect: 'follow' for Apps Script 302 redirects.
+ *  4. Intercept `auth_error: true` globally to clear sessionStorage and return
+ *     the user to the login overlay.
  */
 
 import { CONFIG, isAppsScriptConfigured } from './config.js';
-import { state, getTodayMidnight, toYmd, getDefaultDueDate, isStaffRole } from './state.js';
+import { state, getTodayMidnight, toYmd, getDefaultDueDate } from './state.js';
 
 export const ID_TOKEN_STORAGE_KEY = 'rai_id_token';
 
 let onAuthErrorCallback = null;
 
-/**
- * Registers a global handler invoked whenever any backend response returns `auth_error: true`.
- */
 export function setAuthErrorHandler(handler) {
   onAuthErrorCallback = typeof handler === 'function' ? handler : null;
 }
@@ -99,7 +99,7 @@ async function apiPost(payload, fetchOpts = {}) {
   const baseUrl = CONFIG.APPS_SCRIPT_URL.trim();
   const bodyPayload = { ...payload };
 
-  // Automatically attach stored Google ID token to every POST request when available
+  // Automatically attach stored Google ID token
   if (bodyPayload.id_token === undefined) {
     const token = getStoredIdToken();
     if (token) {
@@ -107,11 +107,19 @@ async function apiPost(payload, fetchOpts = {}) {
     }
   }
 
+  // Automatically attach act_as_email when running in Demo Mode
+  if (
+    bodyPayload.act_as_email === undefined &&
+    state.authConfig.demo_mode &&
+    state.actAsEmail
+  ) {
+    bodyPayload.act_as_email = state.actAsEmail;
+  }
+
   return fetchWithTimeout(
     baseUrl,
     {
       method: 'POST',
-      // REQUIRED by Google Apps Script to avoid CORS preflight OPTIONS failure
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
@@ -122,13 +130,9 @@ async function apiPost(payload, fetchOpts = {}) {
 }
 
 /* =========================================================================
- * Client-Side Image Compression (<canvas> -> max 1024px JPEG @ 0.7)
+ * Client-Side Image Compression (<canvas> using CONFIG dimension & quality)
  * ========================================================================= */
 
-/**
- * Compresses an uploaded image File to max 1024px along its longest edge
- * as JPEG @ 0.7 quality before sending to `upload_photo`.
- */
 export function compressImageFile(
   file,
   maxDimension = CONFIG.IMAGE_MAX_DIMENSION_PX,
@@ -188,9 +192,7 @@ export function compressImageFile(
 }
 
 /* =========================================================================
- * Offline Preview Dataset (ONLY active while APPS_SCRIPT_URL is a placeholder)
- * Mirrors all pre-seeded Section 8 verification scenarios so the frontend can
- * be explored immediately before pasting the Apps Script /exec URL.
+ * Offline Preview Engine (ONLY active if APPS_SCRIPT_URL is a placeholder)
  * ========================================================================= */
 
 let previewDb = null;
@@ -210,298 +212,234 @@ function initPreviewDb() {
       default_loan_days: 7,
       llm_enabled: false,
     },
+    corrective_logic: [
+      { issue_type: 'Damaged', resolution_action: 'Repaired', compensation_type: 'Not Applicable', outcome: 'Restock' },
+      { issue_type: 'Damaged', resolution_action: 'Irreparable', compensation_type: 'Physical Replacement', outcome: 'Restock' },
+      { issue_type: 'Damaged', resolution_action: 'Irreparable', compensation_type: 'Monetary Compensation', outcome: 'Write-Off' },
+      { issue_type: 'Lost', resolution_action: 'Lost', compensation_type: 'Physical Replacement', outcome: 'Restock' },
+      { issue_type: 'Lost', resolution_action: 'Lost', compensation_type: 'Monetary Compensation', outcome: 'Write-Off' },
+    ],
     users: [
-      {
-        email: 'somchai.k@rai.edu',
-        full_name: 'Dr. Somchai Kasemsuk',
-        student_or_staff_id: 'STF-001',
-        role: 'Admin',
-        standing: 'Good',
-      },
-      {
-        email: 'nida.w@rai.edu',
-        full_name: 'Nida Wattana',
-        student_or_staff_id: 'STF-014',
-        role: 'Lab_Staff',
-        standing: 'Good',
-      },
-      {
-        email: 'kavin.t@rai.edu',
-        full_name: 'Kavin Tanapong',
-        student_or_staff_id: 'TA-204',
-        role: 'TA',
-        standing: 'Good',
-      },
-      {
-        email: 'pluem.s@rai.edu',
-        full_name: 'Pluem Sirichai',
-        student_or_staff_id: '66011042',
-        role: 'Student',
-        standing: 'Good',
-      },
-      {
-        email: 'ton.p@rai.edu',
-        full_name: 'Ton Prasert',
-        student_or_staff_id: '66011089',
-        role: 'Student',
-        standing: 'Restricted',
-      },
+      { email: 'admin@rai.edu', full_name: 'Dr. Somchai Admin', student_or_staff_id: 'ADM-001', role: 'Admin', standing: 'Good' },
+      { email: 'supervisor@rai.edu', full_name: 'Nida Supervisor', student_or_staff_id: 'SUP-014', role: 'Supervisor', standing: 'Good' },
+      { email: 'lecturer@rai.edu', full_name: 'Asst. Prof. Kavin', student_or_staff_id: 'LEC-204', role: 'Lecturer', standing: 'Good' },
+      { email: 'student@rai.edu', full_name: 'Pluem Student', student_or_staff_id: '66011042', role: 'Student', standing: 'Good' },
+      { email: 'restricted@rai.edu', full_name: 'Ton Restricted', student_or_staff_id: '66011089', role: 'Student', standing: 'Restricted' },
     ],
     inventory: [
       {
         item_id: 'RAI-MCU-001',
         name: 'Raspberry Pi 5 (8 GB) Lab Kit',
         category: 'Microcontrollers',
-        tracking_type: 'Serialized',
-        total_qty: 8,
-        available_qty: 6,
-        low_stock_threshold: 2,
-        unit_cost: 3200,
-        location_bin: 'A1-02',
-        condition_status: 'Good',
+        brand: 'Raspberry Pi',
+        location: 'ECC-802',
+        detailed_loc: 'Cabinet A · Shelf 1',
+        is_bulk: false,
+        public_total_qty: 6,
+        public_available_qty: 4,
+        reserved_total_qty: 4,
+        reserved_available_qty: 3,
         expiry_date: '',
-        photo_url: '',
-        requires_photo_proof: true,
-      },
-      {
-        item_id: 'RAI-MCU-002',
-        name: 'Jetson Orin Nano Developer Kit',
-        category: 'Microcontrollers',
-        tracking_type: 'Serialized',
-        total_qty: 4,
-        available_qty: 1,
         low_stock_threshold: 2,
-        unit_cost: 18500,
-        location_bin: 'A1-04',
-        condition_status: 'Good',
-        expiry_date: '',
-        photo_url: '',
         requires_photo_proof: true,
+        item_status: 'Active',
+        photo_url: '',
+        notes: 'Includes 27W USB-C PSU & active cooler',
       },
       {
         item_id: 'RAI-SEN-001',
         name: 'RPLIDAR C1 360° Laser Scanner',
         category: 'Sensors',
-        tracking_type: 'Serialized',
-        total_qty: 5,
-        available_qty: 3,
+        brand: 'SLAMTEC',
+        location: 'ECC-802',
+        detailed_loc: 'Rack B · Bin 01',
+        is_bulk: false,
+        public_total_qty: 5,
+        public_available_qty: 3,
+        reserved_total_qty: 2,
+        reserved_available_qty: 2,
+        expiry_date: '',
         low_stock_threshold: 2,
-        unit_cost: 2950,
-        location_bin: 'B2-01',
-        condition_status: 'Good',
-        expiry_date: '',
-        photo_url: '',
         requires_photo_proof: true,
+        item_status: 'Active',
+        photo_url: '',
+        notes: '12 m range, USB-UART adapter included',
       },
       {
-        item_id: 'RAI-SEN-002',
-        name: 'DFRobot HuskyLens AI Vision Sensor',
-        category: 'Sensors',
-        tracking_type: 'Serialized',
-        total_qty: 6,
-        available_qty: 5,
-        low_stock_threshold: 2,
-        unit_cost: 2150,
-        location_bin: 'B2-04',
-        condition_status: 'Good',
+        item_id: 'RAI-CON-BULK-01',
+        name: 'M3 × 10 mm Stainless Hex Screws (Pack)',
+        category: 'Fasteners',
+        brand: 'MISUMI',
+        location: 'ECC-801',
+        detailed_loc: 'Wall Bin F-04',
+        is_bulk: true,
+        public_total_qty: 0,
+        public_available_qty: 0,
+        reserved_total_qty: 0,
+        reserved_available_qty: 0,
         expiry_date: '',
-        photo_url: '',
-        requires_photo_proof: true,
-      },
-      {
-        item_id: 'RAI-SEN-003',
-        name: 'Intel RealSense D435i Depth Camera',
-        category: 'Sensors',
-        tracking_type: 'Serialized',
-        total_qty: 4,
-        available_qty: 4,
-        low_stock_threshold: 1,
-        unit_cost: 12900,
-        location_bin: 'B2-05',
-        condition_status: 'Good',
-        expiry_date: '',
-        photo_url: '',
-        requires_photo_proof: true,
-      },
-      {
-        item_id: 'RAI-ACT-001',
-        name: 'Dynamixel XL430 Servo Kit (6-DOF)',
-        category: 'Actuators',
-        tracking_type: 'Serialized',
-        total_qty: 4,
-        available_qty: 2,
-        low_stock_threshold: 1,
-        unit_cost: 11400,
-        location_bin: 'C1-03',
-        condition_status: 'Maintenance',
-        expiry_date: '',
-        photo_url: '',
-        requires_photo_proof: true,
-      },
-      {
-        item_id: 'RAI-ACT-002',
-        name: 'NEMA 17 Stepper Motor + TMC2209 Kit',
-        category: 'Actuators',
-        tracking_type: 'Consumable',
-        total_qty: 12,
-        available_qty: 10,
-        low_stock_threshold: 3,
-        unit_cost: 680,
-        location_bin: 'C2-01',
-        condition_status: 'Good',
-        expiry_date: '',
-        photo_url: '',
+        low_stock_threshold: 0,
         requires_photo_proof: false,
+        item_status: 'Active',
+        photo_url: '',
+        notes: 'Bulk lab consumable — request exact count needed',
       },
       {
-        item_id: 'RAI-PWR-001',
-        name: '4S 14.8V 5200 mAh LiPo Battery Pack',
-        category: 'Power',
-        tracking_type: 'Serialized',
-        total_qty: 6,
-        available_qty: 5,
-        low_stock_threshold: 2,
-        unit_cost: 1950,
-        location_bin: 'D1-SAFE',
-        condition_status: 'Good',
-        expiry_date: offsetDateYmd(18),
-        photo_url: '',
+        item_id: 'RAI-RES-001',
+        name: 'NVIDIA Jetson AGX Orin 64 GB',
+        category: 'AI Compute',
+        brand: 'NVIDIA',
+        location: 'ECC-804',
+        detailed_loc: 'Secure Locker R-02',
+        is_bulk: false,
+        public_total_qty: 0,
+        public_available_qty: 0,
+        reserved_total_qty: 3,
+        reserved_available_qty: 2,
+        expiry_date: '',
+        low_stock_threshold: 1,
         requires_photo_proof: true,
+        item_status: 'Active',
+        photo_url: '',
+        notes: 'Reserved research pool — Lecturer & above only',
       },
       {
         item_id: 'RAI-CON-001',
         name: 'Lead-Free Solder Paste Sn96.5 (50 g)',
         category: 'Consumables',
-        tracking_type: 'Consumable',
-        total_qty: 5,
-        available_qty: 3,
-        low_stock_threshold: 2,
-        unit_cost: 420,
-        location_bin: 'E1-FRIDGE',
-        condition_status: 'Good',
+        brand: 'Chip Quik',
+        location: 'ECC-801',
+        detailed_loc: 'Fridge E1',
+        is_bulk: false,
+        public_total_qty: 5,
+        public_available_qty: 3,
+        reserved_total_qty: 0,
+        reserved_available_qty: 0,
         expiry_date: offsetDateYmd(5),
-        photo_url: '',
+        low_stock_threshold: 2,
         requires_photo_proof: false,
+        item_status: 'Active',
+        photo_url: '',
+        notes: 'Store at 4°C',
       },
       {
         item_id: 'RAI-CON-002',
-        name: 'Thermal Interface Paste (20 g Syringe)',
+        name: 'Thermal Interface Paste (20 g)',
         category: 'Consumables',
-        tracking_type: 'Consumable',
-        total_qty: 4,
-        available_qty: 0,
+        brand: 'Arctic',
+        location: 'ECC-801',
+        detailed_loc: 'Shelf E1-02',
+        is_bulk: false,
+        public_total_qty: 4,
+        public_available_qty: 0,
+        reserved_total_qty: 0,
+        reserved_available_qty: 0,
+        expiry_date: offsetDateYmd(-10),
         low_stock_threshold: 1,
-        unit_cost: 290,
-        location_bin: 'E1-02',
-        condition_status: 'Expired - Do Not Issue',
-        expiry_date: offsetDateYmd(-12),
-        photo_url: '',
         requires_photo_proof: false,
+        item_status: 'Expired - Do Not Issue',
+        photo_url: '',
+        notes: 'Expired batch — do not issue',
       },
     ],
     borrow_logs: [
       {
-        tx_id: 'TX-2026-000',
-        item_id: 'RAI-SEN-003',
-        borrower_email: 'pluem.s@rai.edu',
-        approved_by: 'nida.w@rai.edu',
-        qty: 1,
-        checkout_time: `${offsetDateYmd(-20)} 10:15:00`,
-        due_date: offsetDateYmd(-13),
-        return_time: `${offsetDateYmd(-13)} 16:40:00`,
-        status: 'Returned',
-        checkout_photo_url: '',
-        return_photo_url: '',
-        notes: 'ROS2 SLAM calibration lab',
-      },
-      {
-        tx_id: 'TX-2026-001',
+        tx_id: 'TX-2026-101',
+        batch_id: 'BATCH-2026-01',
         item_id: 'RAI-MCU-001',
-        borrower_email: 'pluem.s@rai.edu',
-        approved_by: 'nida.w@rai.edu',
-        qty: 1,
-        checkout_time: `${offsetDateYmd(-6)} 09:30:00`,
-        due_date: offsetDateYmd(1),
-        return_time: '',
-        status: 'Active',
-        checkout_photo_url: '',
-        return_photo_url: '',
-        notes: 'Autonomous rover perception node',
+        borrower_email: 'student@rai.edu',
+        pool_type: 'Public',
+        requested_qty: 2,
+        approved_qty: '',
+        requested_due_date: offsetDateYmd(7),
+        approved_due_date: '',
+        advisor_email: 'lecturer@rai.edu',
+        advisor_status: 'Approved',
+        status: 'Pending Approval',
+        created_at: `${offsetDateYmd(0)} 09:15:00`,
+        user_notes: 'ROS2 capstone perception rig',
       },
       {
-        tx_id: 'TX-2026-002',
+        tx_id: 'TX-2026-102',
+        batch_id: 'BATCH-2026-01',
         item_id: 'RAI-SEN-001',
-        borrower_email: 'pluem.s@rai.edu',
-        approved_by: 'kavin.t@rai.edu',
-        qty: 1,
-        checkout_time: `${offsetDateYmd(-10)} 13:20:00`,
-        due_date: offsetDateYmd(-3),
-        return_time: '',
+        borrower_email: 'student@rai.edu',
+        pool_type: 'Public',
+        requested_qty: 1,
+        approved_qty: '',
+        requested_due_date: offsetDateYmd(7),
+        approved_due_date: '',
+        advisor_email: 'lecturer@rai.edu',
+        advisor_status: 'Approved',
+        status: 'Pending Approval',
+        created_at: `${offsetDateYmd(0)} 09:15:00`,
+        user_notes: 'SLAM mapping lidar',
+      },
+      {
+        tx_id: 'TX-2026-103',
+        batch_id: 'BATCH-2026-02',
+        item_id: 'RAI-MCU-001',
+        borrower_email: 'student@rai.edu',
+        pool_type: 'Public',
+        requested_qty: 1,
+        approved_qty: 1,
+        requested_due_date: offsetDateYmd(5),
+        approved_due_date: offsetDateYmd(5),
+        advisor_status: 'Not Required',
+        status: 'Waiting for Collection',
+        reviewed_by: 'supervisor@rai.edu',
+        assigned_units: 'RPI5-UNIT-04',
+        created_at: `${offsetDateYmd(-1)} 11:00:00`,
+      },
+      {
+        tx_id: 'TX-2026-104',
+        batch_id: 'BATCH-2026-03',
+        item_id: 'RAI-SEN-001',
+        borrower_email: 'student@rai.edu',
+        pool_type: 'Public',
+        requested_qty: 1,
+        approved_qty: 1,
+        requested_due_date: offsetDateYmd(-2),
+        approved_due_date: offsetDateYmd(-2),
+        advisor_status: 'Not Required',
         status: 'Overdue',
-        checkout_photo_url: '',
-        return_photo_url: '',
-        notes: 'Indoor mapping capstone test',
+        reviewed_by: 'admin@rai.edu',
+        assigned_units: 'LIDAR-C1-02',
+        created_at: `${offsetDateYmd(-9)} 14:20:00`,
       },
       {
-        tx_id: 'TX-2026-003',
-        item_id: 'RAI-ACT-001',
-        borrower_email: 'ton.p@rai.edu',
-        approved_by: 'nida.w@rai.edu',
-        qty: 1,
-        checkout_time: `${offsetDateYmd(-9)} 11:00:00`,
-        due_date: offsetDateYmd(-2),
-        return_time: `${offsetDateYmd(-1)} 15:10:00`,
-        status: 'Disputed',
-        checkout_photo_url: '',
-        return_photo_url: '',
-        notes: '6-DOF manipulator prototype — servo #3 gear stripped on return',
-      },
-      {
-        tx_id: 'TX-2026-005',
-        item_id: 'RAI-SEN-002',
-        borrower_email: 'pluem.s@rai.edu',
-        approved_by: '',
-        qty: 1,
-        checkout_time: `${offsetDateYmd(0)} 14:05:00`,
-        due_date: offsetDateYmd(7),
-        return_time: '',
-        status: 'Pending',
-        checkout_photo_url: '',
-        return_photo_url: '',
-        notes: 'Line-following & AprilTag demo for Week 9 lab',
+        tx_id: 'TX-2026-105',
+        batch_id: 'BATCH-2026-04',
+        item_id: 'RAI-MCU-001',
+        borrower_email: 'lecturer@rai.edu',
+        pool_type: 'Reserved',
+        requested_qty: 2,
+        approved_qty: 2,
+        requested_due_date: offsetDateYmd(2),
+        approved_due_date: offsetDateYmd(2),
+        advisor_status: 'Not Required',
+        status: 'Pending Inspection',
+        return_method: 'User Returns',
+        return_location: 'ECC-802 Drop-off Desk',
+        return_user_note: 'Returned both kits with cables',
+        created_at: `${offsetDateYmd(-6)} 10:00:00`,
       },
     ],
-    disputes: [
+    broken_inventory: [
       {
-        dispute_id: 'DSP-2026-001',
-        tx_id: 'TX-2026-003',
-        item_id: 'RAI-ACT-001',
-        borrower_email: 'ton.p@rai.edu',
-        reported_by: 'nida.w@rai.edu',
-        opened_at: `${offsetDateYmd(-1)} 15:15:00`,
-        severity: 'Functional',
-        evidence_urls: '',
-        student_statement: '',
-        staff_notes:
-          'Servo #3 horn bracket cracked and internal gearbox slipping under 0.5 N·m load during return check.',
-        status: 'Evidence Requested',
-        resolution_date: '',
-      },
-      {
-        dispute_id: 'DSP-2026-002',
-        tx_id: 'TX-2026-000',
-        item_id: 'RAI-SEN-003',
-        borrower_email: 'pluem.s@rai.edu',
-        reported_by: 'kavin.t@rai.edu',
-        opened_at: `${offsetDateYmd(-13)} 16:45:00`,
-        severity: 'Minor',
-        evidence_urls: '',
-        student_statement:
-          'USB-C strain relief sleeve was already loose on checkout; camera depth stream works normally.',
-        staff_notes:
-          'Verified sensor calibration passes spec. Replaced USB-C cable from spares; classified as normal wear.',
-        status: 'Resolved - Wear & Tear',
-        resolution_date: `${offsetDateYmd(-12)} 10:00:00`,
+        broken_id: 'BRK-2026-001',
+        tx_id: 'TX-2026-099',
+        item_id: 'RAI-SEN-001',
+        item_name: 'RPLIDAR C1 360° Laser Scanner',
+        pool_type: 'Public',
+        borrower_email: 'restricted@rai.edu',
+        issue_type: 'Damaged',
+        qty: 1,
+        remaining_qty: 1,
+        status: 'Open',
+        reported_at: `${offsetDateYmd(-2)} 15:30:00`,
+        reported_by: 'admin@rai.edu',
+        inspection_notes: 'USB-UART adapter port snapped off PCB during return inspection.',
       },
     ],
   };
@@ -509,213 +447,74 @@ function initPreviewDb() {
   return previewDb;
 }
 
-function buildPreviewSnapshot() {
+function buildPreviewSnapshot(actAsEmail) {
   const db = initPreviewDb();
-  const today = getTodayMidnight();
+  const effective =
+    db.users.find((u) => u.email.toLowerCase() === String(actAsEmail || '').toLowerCase()) ||
+    db.users[0];
+  const isStud = effective.role === 'Student';
 
-  let expiringSoon = 0;
-  let expiredItems = 0;
-  db.inventory.forEach((item) => {
-    const condExpired = String(item.condition_status || '').toLowerCase().includes('expired');
-    if (condExpired) {
-      expiredItems += 1;
-      return;
-    }
-    if (item.expiry_date) {
-      const [y, m, d] = item.expiry_date.split('-').map(Number);
-      const diff = Math.round((new Date(y, m - 1, d).getTime() - today.getTime()) / 86400000);
-      if (diff < 0) expiredItems += 1;
-      else if (diff <= 30) expiringSoon += 1;
-    }
-  });
+  const filteredInventory = isStud
+    ? db.inventory
+        .filter((i) => i.is_bulk || i.public_total_qty > 0 || i.public_available_qty > 0)
+        .map((i) => ({ ...i, reserved_total_qty: 0, reserved_available_qty: 0 }))
+    : structuredClone(db.inventory);
 
   return {
     ok: true,
     preview_mode: true,
+    demo_mode: true,
     generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
-    kpis: {
-      total_items: db.inventory.length,
-      active_loans: db.borrow_logs.filter((l) => l.status === 'Active').length,
-      overdue_loans: db.borrow_logs.filter((l) => l.status === 'Overdue').length,
-      pending_requests: db.borrow_logs.filter((l) => l.status === 'Pending').length,
-      open_disputes: db.disputes.filter((d) => !d.status.startsWith('Resolved')).length,
-      expiring_soon: expiringSoon,
-      expired_items: expiredItems,
-    },
-    inventory: structuredClone(db.inventory),
-    users: structuredClone(db.users),
+    auth_user: db.users[0],
+    effective_user: effective,
+    inventory: filteredInventory,
+    broken_inventory: isStud || effective.role === 'Lecturer' ? [] : structuredClone(db.broken_inventory),
     borrow_logs: structuredClone(db.borrow_logs),
-    disputes: structuredClone(db.disputes),
+    users: structuredClone(db.users),
+    corrective_logic: structuredClone(db.corrective_logic),
     public_config: { ...db.public_config },
   };
 }
 
-async function handlePreviewMutation(action, payload) {
+async function handlePreviewPost(action, payload) {
+  await new Promise((r) => setTimeout(r, 260));
   const db = initPreviewDb();
-  // Brief simulated latency for realistic loading UI
-  await new Promise((r) => setTimeout(r, 320));
-
   const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const effEmail = payload.act_as_email || state.actAsEmail || db.users[0].email;
 
-  if (action === 'request_borrow') {
-    const user = db.users.find((u) => u.email.toLowerCase() === String(payload.borrower_email).toLowerCase());
-    const item = db.inventory.find((i) => i.item_id === payload.item_id);
-    if (!user) throw new Error('Borrower not found.');
-    if (user.standing !== 'Good') throw new Error(`Borrowing blocked: user standing is ${user.standing}.`);
-    if (!item) throw new Error('Inventory item not found.');
-    if (item.condition_status.toLowerCase().includes('expired')) throw new Error('Item is expired and cannot be issued.');
-    const qty = Number(payload.qty || 1);
-    if (qty <= 0 || item.available_qty < qty) throw new Error('Insufficient stock available.');
-
-    const nextNum = String(db.borrow_logs.length + 10).padStart(3, '0');
-    const tx_id = `TX-2026-${nextNum}`;
-    db.borrow_logs.unshift({
-      tx_id,
-      item_id: item.item_id,
-      borrower_email: user.email,
-      approved_by: '',
-      qty,
-      checkout_time: nowStr,
-      due_date: payload.due_date || getDefaultDueDate(),
-      return_time: '',
-      status: 'Pending',
-      checkout_photo_url: payload.checkout_photo_url || '',
-      return_photo_url: '',
-      notes: payload.notes || '',
-    });
-    return { ok: true, tx_id, status: 'Pending' };
-  }
-
-  if (action === 'approve_borrow') {
-    const staff = db.users.find((u) => u.email.toLowerCase() === String(payload.staff_email).toLowerCase());
-    if (!staff || !isStaffRole(staff.role)) throw new Error('Staff role required to approve requests.');
-    const loan = db.borrow_logs.find((l) => l.tx_id === payload.tx_id);
-    if (!loan || loan.status !== 'Pending') throw new Error('Pending loan not found.');
-    const item = db.inventory.find((i) => i.item_id === loan.item_id);
-    if (!item || item.available_qty < loan.qty) throw new Error('Insufficient stock to approve this request.');
-
-    const photoUrl = payload.checkout_photo_url || loan.checkout_photo_url;
-    if (item.requires_photo_proof && !photoUrl) {
-      throw new Error('Checkout photo proof is required before approving this item.');
-    }
-
-    item.available_qty -= loan.qty;
-    loan.status = 'Active';
-    loan.approved_by = staff.email;
-    loan.checkout_photo_url = photoUrl || '';
-    loan.checkout_time = nowStr;
-    return { ok: true, tx_id: loan.tx_id, status: 'Active', remaining_qty: item.available_qty };
-  }
-
-  if (action === 'return_item') {
-    const staff = db.users.find((u) => u.email.toLowerCase() === String(payload.staff_email).toLowerCase());
-    if (!staff || !isStaffRole(staff.role)) throw new Error('Staff role required to process returns.');
-    const loan = db.borrow_logs.find((l) => l.tx_id === payload.tx_id);
-    if (!loan || !['Active', 'Overdue'].includes(loan.status)) {
-      throw new Error('Only Active or Overdue loans can be returned.');
-    }
-    const item = db.inventory.find((i) => i.item_id === loan.item_id);
-
-    loan.return_time = nowStr;
-    if (payload.return_photo_url) loan.return_photo_url = payload.return_photo_url;
-    if (payload.notes) {
-      loan.notes = loan.notes ? `${loan.notes} | Return: ${payload.notes}` : payload.notes;
-    }
-
-    if (payload.condition === 'Good') {
-      loan.status = 'Returned';
-      if (item) item.available_qty = Math.min(item.total_qty, item.available_qty + loan.qty);
-      return { ok: true, tx_id: loan.tx_id, status: 'Returned', available_qty: item?.available_qty ?? 0 };
-    }
-
-    // Damaged flow
-    loan.status = 'Disputed';
-    if (item) item.condition_status = 'Maintenance';
-    const borrower = db.users.find((u) => u.email.toLowerCase() === loan.borrower_email.toLowerCase());
-    if (borrower) borrower.standing = 'Restricted';
-
-    const dispute_id = `DSP-2026-${String(db.disputes.length + 1).padStart(3, '0')}`;
-    db.disputes.unshift({
-      dispute_id,
-      tx_id: loan.tx_id,
-      item_id: loan.item_id,
-      borrower_email: loan.borrower_email,
-      reported_by: staff.email,
-      opened_at: nowStr,
-      severity: payload.severity || 'Minor',
-      evidence_urls: payload.return_photo_url || '',
-      student_statement: '',
-      staff_notes: payload.staff_notes || 'Damage flagged on return.',
-      status: 'Evidence Requested',
-      resolution_date: '',
-    });
-    return { ok: true, tx_id: loan.tx_id, status: 'Disputed', dispute_id };
-  }
-
-  if (action === 'submit_dispute_statement') {
-    const dispute = db.disputes.find((d) => d.dispute_id === payload.dispute_id);
-    if (!dispute) throw new Error('Dispute case not found.');
-    if (dispute.borrower_email.toLowerCase() !== String(payload.borrower_email).toLowerCase()) {
-      throw new Error('Only the borrower named on this dispute can submit a statement.');
-    }
-    dispute.student_statement = String(payload.student_statement || '').trim();
-    dispute.status = 'Under Review';
-    return { ok: true, dispute_id: dispute.dispute_id, status: 'Under Review' };
-  }
-
-  if (action === 'resolve_dispute') {
-    const staff = db.users.find((u) => u.email.toLowerCase() === String(payload.staff_email).toLowerCase());
-    if (!staff || !isStaffRole(staff.role)) throw new Error('Staff role required to resolve disputes.');
-    const dispute = db.disputes.find((d) => d.dispute_id === payload.dispute_id);
-    if (!dispute) throw new Error('Dispute case not found.');
-
-    dispute.status = payload.resolution;
-    dispute.resolution_date = nowStr;
-    if (payload.staff_notes) {
-      dispute.staff_notes = dispute.staff_notes
-        ? `${dispute.staff_notes}\n[Resolution] ${payload.staff_notes}`
-        : payload.staff_notes;
-    }
-
-    const borrower = db.users.find((u) => u.email.toLowerCase() === dispute.borrower_email.toLowerCase());
-    if (borrower && (payload.resolution === 'Resolved - Wear & Tear' || payload.clear_standing)) {
-      borrower.standing = 'Good';
-    }
-
-    if (payload.restore_item_stock) {
-      const item = db.inventory.find((i) => i.item_id === dispute.item_id);
-      const loan = db.borrow_logs.find((l) => l.tx_id === dispute.tx_id);
-      if (item) {
-        item.condition_status = 'Good';
-        item.available_qty = Math.min(item.total_qty, item.available_qty + (loan?.qty || 1));
-      }
-    }
-
-    return { ok: true, dispute_id: dispute.dispute_id, status: dispute.status };
-  }
-
-  if (action === 'upload_photo') {
-    // In preview mode, return the compressed data URL so before/after preview works seamlessly
-    return {
-      ok: true,
-      photo_url: payload.base64_data,
-    };
-  }
-
+  if (action === 'get_dashboard') return buildPreviewSnapshot(effEmail);
+  if (action === 'verify_session') return { ok: true, auth_user: db.users[0] };
+  if (action === 'upload_photo') return { ok: true, photo_url: payload.base64_data };
   if (action === 'ask_llm') {
-    return {
-      ok: true,
-      offline: true,
-      answer:
-        'Local RAI LLM is currently offline (unconfigured in preview mode). Once your Apps Script URL is set in js/config.js and LLM_ENABLED is active on the backend, I will answer live inventory questions directly from the Google Sheet.',
-    };
+    return { ok: true, offline: true, answer: 'Local RAI LLM is offline in preview mode.' };
   }
-
-  throw new Error(`Unsupported action: ${action}`);
+  if (action === 'submit_cart') {
+    const batchId = `BATCH-2026-${String(db.borrow_logs.length + 1).padStart(2, '0')}`;
+    const hasAdv = Boolean(String(payload.advisor_email || '').trim());
+    (payload.items || []).forEach((it, idx) => {
+      db.borrow_logs.unshift({
+        tx_id: `TX-2026-${200 + db.borrow_logs.length + idx}`,
+        batch_id: batchId,
+        item_id: it.item_id,
+        borrower_email: effEmail,
+        pool_type: it.pool_type || 'Public',
+        requested_qty: Number(it.qty || 1),
+        approved_qty: '',
+        requested_due_date: it.due_date || getDefaultDueDate(),
+        advisor_email: payload.advisor_email || '',
+        advisor_status: hasAdv ? 'Pending' : 'Not Required',
+        status: hasAdv ? 'Pending Advisor' : 'Pending Approval',
+        created_at: nowStr,
+        user_notes: [it.notes, payload.user_notes].filter(Boolean).join(' · '),
+      });
+    });
+    return { ok: true, batch_id: batchId, count: (payload.items || []).length };
+  }
+  return { ok: true };
 }
 
 /* =========================================================================
- * Public API Endpoints
+ * Public Apps Script v3 API Endpoints
  * ========================================================================= */
 
 export async function fetchAuthConfig() {
@@ -734,10 +533,7 @@ export async function fetchAuthConfig() {
 
 export async function verifySession(idToken) {
   if (!isAppsScriptConfigured()) {
-    return {
-      ok: true,
-      auth_user: initPreviewDb().users[0],
-    };
+    return handlePreviewPost('verify_session', { id_token: idToken });
   }
   return apiPost(
     {
@@ -748,100 +544,188 @@ export async function verifySession(idToken) {
   );
 }
 
-export async function checkHealth() {
-  if (!isAppsScriptConfigured()) {
-    return {
-      ok: true,
-      service: 'RAI Inventory Preview Mode',
-      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-      preview_mode: true,
-    };
-  }
-  return apiGet({ action: 'health' });
-}
-
 export async function fetchDashboard(refresh = false) {
+  const actAs = state.authConfig.demo_mode && state.actAsEmail ? state.actAsEmail : undefined;
   if (!isAppsScriptConfigured()) {
-    await new Promise((r) => setTimeout(r, 250));
-    return buildPreviewSnapshot();
+    return handlePreviewPost('get_dashboard', { act_as_email: actAs, refresh });
   }
 
-  if (state.authConfig.require_auth) {
+  // v3 primary endpoint: POST get_dashboard (supports id_token + act_as_email)
+  if (state.authConfig.require_auth || state.authConfig.demo_mode) {
     return apiPost({
       action: 'get_dashboard',
       id_token: getStoredIdToken(),
+      act_as_email: actAs,
       refresh: Boolean(refresh),
     });
   }
 
+  // Fallback GET when require_auth === false && demo_mode === false
   return apiGet({
     action: 'dashboard',
     refresh: refresh ? '1' : undefined,
   });
 }
 
-export async function requestBorrow(params) {
+export async function upsertInventoryItem(params) {
   const payload = {
-    action: 'request_borrow',
-    borrower_email: params.borrower_email,
-    item_id: params.item_id,
-    qty: Number(params.qty),
-    due_date: params.due_date || undefined,
-    checkout_photo_url: params.checkout_photo_url || '',
-    notes: params.notes || '',
+    action: 'upsert_inventory_item',
+    item_id: String(params.item_id || '').trim(),
+    name: String(params.name || '').trim(),
+    category: String(params.category || '').trim(),
+    brand: String(params.brand || '').trim(),
+    location: String(params.location || '').trim(),
+    detailed_loc: String(params.detailed_loc || '').trim(),
+    is_bulk: Boolean(params.is_bulk),
+    public_total_qty: Number(params.public_total_qty || 0),
+    public_available_qty: Number(params.public_available_qty || 0),
+    reserved_total_qty: Number(params.reserved_total_qty || 0),
+    reserved_available_qty: Number(params.reserved_available_qty || 0),
+    expiry_date: String(params.expiry_date || '').trim(),
+    low_stock_threshold: Number(params.low_stock_threshold || 0),
+    requires_photo_proof: Boolean(params.requires_photo_proof),
+    item_status: String(params.item_status || 'Active').trim(),
+    photo_url: String(params.photo_url || '').trim(),
+    notes: String(params.notes || '').trim(),
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('request_borrow', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('upsert_inventory_item', payload);
   return apiPost(payload);
 }
 
-export async function approveBorrow(params) {
+export async function submitCart({ items, advisor_email = '', user_notes = '' }) {
   const payload = {
-    action: 'approve_borrow',
+    action: 'submit_cart',
+    items: (items || []).map((i) => ({
+      item_id: i.item_id,
+      pool_type: i.pool_type || 'Public',
+      qty: Number(i.qty || 1),
+      due_date: i.due_date || getDefaultDueDate(),
+      notes: String(i.notes || '').trim(),
+    })),
+    advisor_email: String(advisor_email || '').trim(),
+    user_notes: String(user_notes || '').trim(),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('submit_cart', payload);
+  return apiPost(payload);
+}
+
+export async function editRequest(params) {
+  const payload = {
+    action: 'edit_request',
     tx_id: params.tx_id,
-    staff_email: params.staff_email,
-    checkout_photo_url: params.checkout_photo_url || '',
+    requested_qty: Number(params.requested_qty),
+    requested_due_date: params.requested_due_date,
+    user_notes: String(params.user_notes || '').trim(),
+    pool_type: params.pool_type || 'Public',
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('approve_borrow', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('edit_request', payload);
   return apiPost(payload);
 }
 
-export async function returnItem(params) {
+export async function cancelRequest(txId) {
   const payload = {
-    action: 'return_item',
+    action: 'cancel_request',
+    tx_id: txId,
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('cancel_request', payload);
+  return apiPost(payload);
+}
+
+export async function reviewRequest(params) {
+  const payload = {
+    action: 'review_request',
     tx_id: params.tx_id,
-    staff_email: params.staff_email,
-    condition: params.condition, // 'Good' | 'Damaged'
-    severity: params.severity || undefined,
-    return_photo_url: params.return_photo_url || '',
-    staff_notes: params.staff_notes || '',
-    notes: params.notes || '',
+    decision: params.decision, // 'approve' | 'reject'
+    approved_qty: params.approved_qty !== undefined ? Number(params.approved_qty) : undefined,
+    approved_due_date: params.approved_due_date || undefined,
+    approval_notes: String(params.approval_notes || '').trim(),
+    assigned_units: String(params.assigned_units || '').trim(),
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('return_item', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('review_request', payload);
   return apiPost(payload);
 }
 
-export async function submitDisputeStatement(params) {
+export async function bulkReviewRequests(params) {
   const payload = {
-    action: 'submit_dispute_statement',
-    dispute_id: params.dispute_id,
-    borrower_email: params.borrower_email,
-    student_statement: params.student_statement,
+    action: 'bulk_review_requests',
+    ...(Array.isArray(params.items)
+      ? { items: params.items }
+      : {
+          tx_ids: params.tx_ids || [],
+          decision: params.decision, // 'approve' | 'reject'
+          approval_notes: String(params.approval_notes || '').trim(),
+        }),
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('submit_dispute_statement', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('bulk_review_requests', payload);
   return apiPost(payload);
 }
 
-export async function resolveDispute(params) {
+export async function confirmHandover(params) {
   const payload = {
-    action: 'resolve_dispute',
-    dispute_id: params.dispute_id,
-    staff_email: params.staff_email,
-    resolution: params.resolution, // 'Resolved - Wear & Tear' | 'Resolved - Liable'
-    staff_notes: params.staff_notes || '',
-    clear_standing: Boolean(params.clear_standing),
-    restore_item_stock: Boolean(params.restore_item_stock),
+    action: 'confirm_handover',
+    tx_id: params.tx_id,
+    assigned_units: String(params.assigned_units || '').trim(),
+    handover_photo_url: String(params.handover_photo_url || '').trim(),
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('resolve_dispute', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('confirm_handover', payload);
+  return apiPost(payload);
+}
+
+export async function submitUserReturn(params) {
+  const payload = {
+    action: 'submit_user_return',
+    tx_id: params.tx_id,
+    return_photo_url: String(params.return_photo_url || '').trim(),
+    return_location: String(params.return_location || '').trim(),
+    return_user_note: String(params.return_user_note || '').trim(),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('submit_user_return', payload);
+  return apiPost(payload);
+}
+
+export async function confirmReturn(params) {
+  const payload = {
+    action: 'confirm_return',
+    tx_id: params.tx_id,
+    return_admin_note: String(params.return_admin_note || '').trim(),
+    return_photo_url: String(params.return_photo_url || '').trim(),
+    return_location: String(params.return_location || '').trim(),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('confirm_return', payload);
+  return apiPost(payload);
+}
+
+export async function inspectReturn(params) {
+  const payload = {
+    action: 'inspect_return',
+    tx_id: params.tx_id,
+    good_qty: Number(params.good_qty || 0),
+    damaged_qty: Number(params.damaged_qty || 0),
+    lost_qty: Number(params.lost_qty || 0),
+    inspection_notes: String(params.inspection_notes || '').trim(),
+    damage_photo_url: String(params.damage_photo_url || '').trim(),
+    restrict_borrower: Boolean(params.restrict_borrower),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('inspect_return', payload);
+  return apiPost(payload);
+}
+
+export async function resolveCorrective(params) {
+  const payload = {
+    action: 'resolve_corrective',
+    broken_id: params.broken_id,
+    resolution_action: params.resolution_action,
+    compensation_type: params.compensation_type,
+    qty: Number(params.qty || 1),
+    repair_vendor: String(params.repair_vendor || '').trim(),
+    compensation_amount:
+      params.compensation_amount !== '' && params.compensation_amount !== undefined
+        ? Number(params.compensation_amount)
+        : '',
+    resolution_notes: String(params.resolution_notes || '').trim(),
+    evidence_url: String(params.evidence_url || '').trim(),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('resolve_corrective', payload);
   return apiPost(payload);
 }
 
@@ -852,7 +736,7 @@ export async function uploadPhoto(params) {
     mime_type: params.mime_type || 'image/jpeg',
     file_name: params.file_name || `evidence_${Date.now()}.jpg`,
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('upload_photo', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('upload_photo', payload);
   return apiPost(payload);
 }
 
@@ -861,6 +745,6 @@ export async function askLlm(question) {
     action: 'ask_llm',
     question: String(question || '').trim(),
   };
-  if (!isAppsScriptConfigured()) return handlePreviewMutation('ask_llm', payload);
+  if (!isAppsScriptConfigured()) return handlePreviewPost('ask_llm', payload);
   return apiPost(payload);
 }

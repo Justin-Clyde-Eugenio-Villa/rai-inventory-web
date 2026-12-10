@@ -1,11 +1,11 @@
 /**
- * RAI Inventory Web App — Chart.js Dashboard Visualizers
+ * RAI Inventory Web App — Chart.js Dashboard Visualizers (v3)
  * ---------------------------------------------------------------------------
- * Renders interactive charts with clean destroy/re-render lifecycle so data
- * refreshes and tab switches never leak canvases or produce ghost tooltips.
+ * Handles 886+ real items cleanly (top 10 categories + "Other" bucket) and
+ * visualizes the full 10-stage loan lifecycle with clean destroy/re-render.
  */
 
-import { state, parseNumber } from './state.js';
+import { state, canSeeReservedPool, getVisibleStockCounts } from './state.js';
 
 const chartRegistry = new Map();
 
@@ -23,9 +23,6 @@ export function destroyAllCharts() {
   }
 }
 
-/**
- * Renders both dashboard analytics charts if their canvases are currently mounted.
- */
 export function renderDashboardCharts() {
   if (typeof window.Chart === 'undefined') return;
   renderCategoryStockChart();
@@ -33,7 +30,7 @@ export function renderDashboardCharts() {
 }
 
 /**
- * Chart 1: Stock Availability vs. Checked-Out / Unavailable by Category (Bar Chart)
+ * Chart 1: Stock Availability vs. Checked-Out by Category (Top 10 + Other)
  */
 function renderCategoryStockChart() {
   const canvas = document.getElementById('chart-category-stock');
@@ -42,33 +39,59 @@ function renderCategoryStockChart() {
 
   destroyChart('categoryStock');
 
-  // Aggregate by category
-  const buckets = new Map();
+  const showReserved = canSeeReservedPool();
+  const rawBuckets = new Map();
+
   state.inventory.forEach((item) => {
     const cat = item.category || 'Uncategorized';
-    if (!buckets.has(cat)) {
-      buckets.set(cat, { available: 0, checkedOut: 0, total: 0, items: 0 });
+    if (!rawBuckets.has(cat)) {
+      rawBuckets.set(cat, { available: 0, checkedOut: 0, total: 0, skus: 0, bulkSkus: 0 });
     }
-    const b = buckets.get(cat);
-    const total = Math.max(0, parseNumber(item.total_qty, 0));
-    const avail = Math.max(0, Math.min(total, parseNumber(item.available_qty, 0)));
+    const b = rawBuckets.get(cat);
+    b.skus += 1;
+    if (item.is_bulk) {
+      b.bulkSkus += 1;
+      return;
+    }
+    const counts = getVisibleStockCounts(item, showReserved);
+    const total = Math.max(0, counts.total_qty);
+    const avail = Math.max(0, Math.min(total, counts.available_qty));
     const out = Math.max(0, total - avail);
     b.available += avail;
     b.checkedOut += out;
     b.total += total;
-    b.items += 1;
   });
 
-  const labels = Array.from(buckets.keys());
-  if (labels.length === 0) {
+  if (rawBuckets.size === 0) {
     if (emptyEl) emptyEl.classList.remove('hidden');
     canvas.classList.add('hidden');
     return;
   }
 
+  // Sort by SKU/total capacity and cap to top 10 + "Other" for crisp readability with 886+ items
+  const sorted = Array.from(rawBuckets.entries()).sort(
+    (a, b) => b[1].total - a[1].total || b[1].skus - a[1].skus
+  );
+  const buckets = new Map();
+  const MAX_BARS = 10;
+
+  sorted.slice(0, MAX_BARS).forEach(([cat, stats]) => buckets.set(cat, stats));
+  if (sorted.length > MAX_BARS) {
+    const other = { available: 0, checkedOut: 0, total: 0, skus: 0, bulkSkus: 0 };
+    sorted.slice(MAX_BARS).forEach(([, stats]) => {
+      other.available += stats.available;
+      other.checkedOut += stats.checkedOut;
+      other.total += stats.total;
+      other.skus += stats.skus;
+      other.bulkSkus += stats.bulkSkus;
+    });
+    buckets.set(`Other (${sorted.length - MAX_BARS})`, other);
+  }
+
   if (emptyEl) emptyEl.classList.add('hidden');
   canvas.classList.remove('hidden');
 
+  const labels = Array.from(buckets.keys());
   const availableSeries = labels.map((l) => buckets.get(l).available);
   const checkedOutSeries = labels.map((l) => buckets.get(l).checkedOut);
 
@@ -80,30 +103,27 @@ function renderCategoryStockChart() {
         {
           label: 'Available Units',
           data: availableSeries,
-          backgroundColor: '#F97316', // Primary Orange
+          backgroundColor: '#F97316',
           hoverBackgroundColor: '#EA580C',
           borderRadius: 6,
-          maxBarThickness: 36,
+          maxBarThickness: 32,
         },
         {
-          label: 'Checked Out / Unavailable',
+          label: 'Checked Out / Allocated',
           data: checkedOutSeries,
-          backgroundColor: '#FCD34D', // Warm Amber
+          backgroundColor: '#FCD34D',
           hoverBackgroundColor: '#F59E0B',
           borderColor: '#F59E0B',
           borderWidth: 1,
           borderRadius: 6,
-          maxBarThickness: 36,
+          maxBarThickness: 32,
         },
       ],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      interaction: {
-        mode: 'index',
-        intersect: false,
-      },
+      interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: {
           position: 'top',
@@ -112,19 +132,17 @@ function renderCategoryStockChart() {
             usePointStyle: true,
             pointStyle: 'rectRounded',
             boxWidth: 10,
-            padding: 14,
+            padding: 12,
             color: '#475569',
             font: {
               family: "'Plus Jakarta Sans', system-ui, sans-serif",
-              size: 12,
+              size: 11,
               weight: '600',
             },
           },
         },
         tooltip: {
           backgroundColor: '#0F172A',
-          titleColor: '#FFFFFF',
-          bodyColor: '#E2E8F0',
           padding: 10,
           cornerRadius: 8,
           callbacks: {
@@ -132,7 +150,8 @@ function renderCategoryStockChart() {
               const cat = items[0]?.label;
               const stats = buckets.get(cat);
               if (!stats) return '';
-              return `Total Capacity: ${stats.total} units (${stats.items} SKUs)`;
+              const bulkNote = stats.bulkSkus > 0 ? ` · ${stats.bulkSkus} BULK` : '';
+              return `Tracked Units: ${stats.total} (${stats.skus} SKUs${bulkNote})`;
             },
           },
         },
@@ -143,6 +162,8 @@ function renderCategoryStockChart() {
           grid: { display: false },
           ticks: {
             color: '#475569',
+            maxRotation: 35,
+            minRotation: 0,
             font: {
               family: "'Plus Jakarta Sans', system-ui, sans-serif",
               size: 11,
@@ -153,14 +174,8 @@ function renderCategoryStockChart() {
         y: {
           stacked: true,
           beginAtZero: true,
-          ticks: {
-            precision: 0,
-            color: '#64748B',
-            font: { size: 11 },
-          },
-          grid: {
-            color: '#F1F5F9',
-          },
+          ticks: { precision: 0, color: '#64748B', font: { size: 11 } },
+          grid: { color: '#F1F5F9' },
         },
       },
     },
@@ -170,7 +185,7 @@ function renderCategoryStockChart() {
 }
 
 /**
- * Chart 2: Loan Status Breakdown (Doughnut Chart)
+ * Chart 2: 10-Stage Loan Status Breakdown (Doughnut Chart)
  */
 function renderLoanStatusChart() {
   const canvas = document.getElementById('chart-loan-status');
@@ -180,30 +195,25 @@ function renderLoanStatusChart() {
 
   destroyChart('loanStatus');
 
-  const statusOrder = ['Active', 'Pending', 'Overdue', 'Disputed', 'Returned'];
   const palette = {
-    Active: '#F97316',   // Primary Orange
-    Pending: '#F59E0B',  // Amber
-    Overdue: '#EF4444',  // Red
-    Disputed: '#8B5CF6', // Violet (clearly distinct from Overdue)
-    Returned: '#10B981', // Emerald
+    'Pending Advisor': '#FDE047',
+    'Pending Approval': '#F59E0B',
+    'Waiting for Collection': '#0EA5E9',
+    Active: '#F97316',
+    Overdue: '#EF4444',
+    'Returned by User': '#14B8A6',
+    'Pending Inspection': '#6366F1',
+    'Pending Corrective Action': '#8B5CF6',
+    'Cleared & Restocked': '#10B981',
+    'Cleared - Resolved': '#059669',
+    Rejected: '#94A3B8',
+    Cancelled: '#CBD5E1',
   };
 
-  const counts = {
-    Active: 0,
-    Pending: 0,
-    Overdue: 0,
-    Disputed: 0,
-    Returned: 0,
-  };
-
+  const counts = new Map();
   state.borrow_logs.forEach((log) => {
-    const status = log.status;
-    if (Object.prototype.hasOwnProperty.call(counts, status)) {
-      counts[status] += 1;
-    } else {
-      counts[status] = (counts[status] || 0) + 1;
-    }
+    const s = log.status || 'Unknown';
+    counts.set(s, (counts.get(s) || 0) + 1);
   });
 
   const totalLoans = state.borrow_logs.length;
@@ -211,8 +221,8 @@ function renderLoanStatusChart() {
     totalBadge.textContent = `${totalLoans} total`;
   }
 
-  const activeStatuses = statusOrder.filter((s) => counts[s] > 0);
-  if (totalLoans === 0 || activeStatuses.length === 0) {
+  const labels = Array.from(counts.keys());
+  if (totalLoans === 0 || labels.length === 0) {
     if (emptyEl) emptyEl.classList.remove('hidden');
     canvas.classList.add('hidden');
     return;
@@ -224,13 +234,13 @@ function renderLoanStatusChart() {
   const chart = new window.Chart(canvas.getContext('2d'), {
     type: 'doughnut',
     data: {
-      labels: activeStatuses,
+      labels,
       datasets: [
         {
-          data: activeStatuses.map((s) => counts[s]),
-          backgroundColor: activeStatuses.map((s) => palette[s] || '#94A3B8'),
+          data: labels.map((s) => counts.get(s)),
+          backgroundColor: labels.map((s) => palette[s] || '#94A3B8'),
           borderColor: '#FFFFFF',
-          borderWidth: 3,
+          borderWidth: 2,
           hoverOffset: 6,
         },
       ],
@@ -238,18 +248,18 @@ function renderLoanStatusChart() {
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      cutout: '64%',
+      cutout: '62%',
       plugins: {
         legend: {
           position: 'bottom',
           labels: {
             usePointStyle: true,
             pointStyle: 'circle',
-            padding: 14,
+            padding: 10,
             color: '#475569',
             font: {
               family: "'Plus Jakarta Sans', system-ui, sans-serif",
-              size: 12,
+              size: 11,
               weight: '600',
             },
           },

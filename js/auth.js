@@ -1,9 +1,9 @@
 /**
- * RAI Inventory Web App — Authentication Module (GIS + Runtime Demo Mode)
+ * RAI Inventory Web App — Authentication Module (GIS + Runtime Demo Mode v3)
  * ---------------------------------------------------------------------------
  * Driven dynamically by the Google Sheet `Config` tab via `?action=auth_config`:
  *  - require_auth        : Gates app behind Google Identity Services login overlay
- *  - demo_mode           : Enables/hides the header Demo Account Switcher
+ *  - demo_mode           : Enables/hides the header Demo Account Switcher (`act_as_email`)
  *  - google_client_id    : OAuth 2.0 Web Client ID passed to google.accounts.id
  *  - allowed_email_domain: Displayed as domain guidance on the login card
  */
@@ -60,14 +60,41 @@ export function applyAuthConfig(cfg = {}) {
     state.public_config.allowed_email_domain = allowedDomain;
   }
 
+  // Restore persisted act_as_email when demo_mode is active so initial get_dashboard uses it
+  if (demoMode) {
+    state.actAsEmail = loadSavedActAsEmail();
+  } else {
+    state.actAsEmail = '';
+  }
+
   return state.authConfig;
+}
+
+export function loadSavedActAsEmail() {
+  try {
+    return (localStorage.getItem(DEMO_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setActAsEmail(email) {
+  const clean = String(email || '').trim();
+  state.actAsEmail = clean;
+  try {
+    if (clean) localStorage.setItem(DEMO_STORAGE_KEY, clean);
+    else localStorage.removeItem(DEMO_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  return clean;
 }
 
 export function saveIdToken(token) {
   try {
     sessionStorage.setItem(ID_TOKEN_STORAGE_KEY, String(token || ''));
   } catch {
-    // Ignore storage quota / private mode restrictions
+    // Ignore storage restrictions
   }
 }
 
@@ -83,7 +110,7 @@ export function saveCachedAuthUser(user) {
       sessionStorage.removeItem(AUTH_USER_STORAGE_KEY);
     }
   } catch {
-    // Ignore storage errors
+    // Ignore
   }
 }
 
@@ -108,13 +135,10 @@ export function clearAuthSession() {
     }
   }
   state.authUser = null;
+  state.effectiveUser = null;
   state.activeUser = null;
 }
 
-/**
- * Extracts and normalizes the authenticated user returned by `verify_session`,
- * merging Google profile details (picture/name) from the ID token JWT.
- */
 export function setAuthUserFromVerification(res, idToken) {
   let jwt = {};
   try {
@@ -143,15 +167,13 @@ export function setAuthUserFromVerification(res, idToken) {
   saveCachedAuthUser(normalized);
 
   if (!state.authConfig.demo_mode) {
+    state.effectiveUser = normalized;
     state.activeUser = normalized;
   }
 
   return normalized;
 }
 
-/**
- * Restores cached Google user metadata on reload while a stored id_token exists.
- */
 export function hydrateAuthUserFromSession() {
   const token = getStoredIdToken();
   if (!token) {
@@ -181,90 +203,91 @@ export function hydrateAuthUserFromSession() {
       return hydrated;
     }
   } catch {
-    // Let backend verify_session / get_dashboard reject malformed token
+    // Let backend reject malformed token via auth_error
   }
   return null;
 }
 
 /* =========================================================================
- * Active Persona Resolution (Demo Mode vs. Locked Authenticated User)
+ * Effective User Resolution (v3: effective_user + Demo Mode act_as_email)
  * ========================================================================= */
 
-/**
- * Resolves `state.activeUser` after dashboard data & Users roster are loaded.
- *  - When `demo_mode` is false: strictly locked to `state.authUser`.
- *  - When `demo_mode` is true : allows selecting any account from `state.users`.
- */
 export function initializeAuth() {
+  // If backend already provided authoritative effective_user, sync & keep it
+  if (state.effectiveUser?.email) {
+    state.activeUser = state.effectiveUser;
+    if (state.authConfig.demo_mode && !state.actAsEmail) {
+      setActAsEmail(state.effectiveUser.email);
+    }
+    return state.effectiveUser;
+  }
+
   if (!state.authConfig.demo_mode) {
     if (state.authUser?.email) {
       const matched = getUserByEmail(state.authUser.email);
-      state.activeUser = matched
-        ? { ...matched, ...state.authUser, standing: matched.standing || state.authUser.standing, role: matched.role || state.authUser.role }
+      const locked = matched
+        ? {
+            ...matched,
+            ...state.authUser,
+            standing: matched.standing || state.authUser.standing,
+            role: matched.role || state.authUser.role,
+          }
         : state.authUser;
-      saveCachedAuthUser(state.activeUser);
+      state.effectiveUser = locked;
+      state.activeUser = locked;
+      saveCachedAuthUser(locked);
     } else {
+      state.effectiveUser = null;
       state.activeUser = null;
     }
-    return state.activeUser;
+    return state.effectiveUser;
   }
 
-  // Demo mode enabled: restore saved demo persona, else prefer signed-in user in roster, else first staff/user
-  let savedEmail = '';
-  try {
-    savedEmail = localStorage.getItem(DEMO_STORAGE_KEY) || '';
-  } catch {
-    savedEmail = '';
-  }
-
+  // Demo mode fallback if backend did not send effective_user
+  const savedEmail = state.actAsEmail || loadSavedActAsEmail();
   let chosen = savedEmail ? getUserByEmail(savedEmail) : null;
-
   if (!chosen && state.authUser?.email) {
     chosen = getUserByEmail(state.authUser.email);
   }
-
   if (!chosen && state.users.length > 0) {
     chosen =
-      state.users.find((u) => u.role === 'Lab_Staff' || u.role === 'Admin') ||
+      state.users.find((u) => u.role === 'Admin') ||
+      state.users.find((u) => u.role === 'Supervisor') ||
       state.users[0];
   }
-
   if (!chosen && state.authUser) {
     chosen = state.authUser;
   }
 
+  state.effectiveUser = chosen || null;
   state.activeUser = chosen || null;
   if (chosen) {
-    try {
-      localStorage.setItem(DEMO_STORAGE_KEY, chosen.email);
-    } catch {
-      // Ignore storage errors
-    }
+    setActAsEmail(chosen.email);
   }
-  return state.activeUser;
+  return state.effectiveUser;
 }
 
 /**
- * Switches active demo account (only permitted when runtime `demo_mode` is true).
+ * Selects a Demo Mode persona (`act_as_email`). Caller should immediately
+ * re-fetch `get_dashboard` so the backend returns server-filtered inventory
+ * and authoritative `effective_user` for the chosen role.
  */
 export function switchDemoUser(email) {
   if (!state.authConfig.demo_mode) return null;
   const user = getUserByEmail(email);
   if (!user) return null;
 
-  state.activeUser = {
+  setActAsEmail(user.email);
+  const nextUser = {
     ...user,
     picture:
       state.authUser && user.email.toLowerCase() === state.authUser.email.toLowerCase()
         ? state.authUser.picture || ''
         : '',
   };
-  try {
-    localStorage.setItem(DEMO_STORAGE_KEY, user.email);
-  } catch {
-    // Ignore storage errors
-  }
-  return state.activeUser;
+  state.effectiveUser = nextUser;
+  state.activeUser = nextUser;
+  return nextUser;
 }
 
 /* =========================================================================
@@ -290,12 +313,20 @@ function waitForGisLibrary(timeoutMs = 10000) {
 
     const existing = document.querySelector('script[src*="accounts.google.com/gsi/client"]');
     if (existing) {
-      existing.addEventListener('load', () => {
-        if (window.google?.accounts?.id) finish();
-      }, { once: true });
-      existing.addEventListener('error', () => {
-        finish(new Error('Failed to load Google Sign-In script. Check your internet connection.'));
-      }, { once: true });
+      existing.addEventListener(
+        'load',
+        () => {
+          if (window.google?.accounts?.id) finish();
+        },
+        { once: true }
+      );
+      existing.addEventListener(
+        'error',
+        () => {
+          finish(new Error('Failed to load Google Sign-In script. Check your internet connection.'));
+        },
+        { once: true }
+      );
     } else {
       const script = document.createElement('script');
       script.src = 'https://accounts.google.com/gsi/client';
@@ -311,9 +342,7 @@ function waitForGisLibrary(timeoutMs = 10000) {
     }
 
     const pollId = setInterval(() => {
-      if (window.google?.accounts?.id) {
-        finish();
-      }
+      if (window.google?.accounts?.id) finish();
     }, 80);
 
     const timerId = setTimeout(() => {
@@ -322,10 +351,6 @@ function waitForGisLibrary(timeoutMs = 10000) {
   });
 }
 
-/**
- * Initializes Google Identity Services with `clientId` from `auth_config` and
- * renders the Google Sign-In button into `containerEl`.
- */
 export async function renderGoogleLoginButton(containerEl, { clientId, onCredential, onError } = {}) {
   const cleanClientId = String(clientId || state.authConfig.google_client_id || '').trim();
   if (!cleanClientId) {
@@ -384,25 +409,22 @@ export function disableGoogleAutoSelect() {
   }
 }
 
-/**
- * Signs out of Google Identity Services, clears sessionStorage, and resets auth state.
- */
 export function signOut() {
   disableGoogleAutoSelect();
   clearAuthSession();
 }
 
 /* =========================================================================
- * UI Badge Metadata Helpers
+ * UI Badge Metadata Helpers (4 v3 Roles + Standing)
  * ========================================================================= */
 
 export function getRoleBadgeClasses(role) {
-  switch (role) {
+  switch (String(role || '').trim()) {
     case 'Admin':
       return 'bg-orange-100 text-orange-800 border-orange-200';
-    case 'Lab_Staff':
-      return 'bg-amber-100 text-amber-800 border-amber-200';
-    case 'TA':
+    case 'Supervisor':
+      return 'bg-amber-100 text-amber-900 border-amber-300';
+    case 'Lecturer':
       return 'bg-sky-100 text-sky-800 border-sky-200';
     default:
       return 'bg-slate-100 text-slate-700 border-slate-200';
@@ -410,7 +432,7 @@ export function getRoleBadgeClasses(role) {
 }
 
 export function getStandingBadgeClasses(standing) {
-  switch (standing) {
+  switch (String(standing || 'Good').trim()) {
     case 'Good':
       return 'bg-emerald-50 text-emerald-700 border-emerald-200';
     case 'Restricted':
