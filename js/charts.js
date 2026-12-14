@@ -1,13 +1,21 @@
 /**
  * RAI Inventory Web App — Chart.js Dashboard Visualizers (v3)
  * ---------------------------------------------------------------------------
- * Handles 886+ real items cleanly (top 10 categories + "Other" bucket) and
- * visualizes the full loan status lifecycle with clean destroy/re-render.
+ * Handles 886+ real items cleanly (Top 10 categories plotted by default with
+ * optional "Include Other" toggle + summary aggregation for remaining categories)
+ * and visualizes the full loan status lifecycle with clean destroy/re-render.
  */
 
 import { state, isAdmin, canSeePoolSplit, getVisibleStockCounts } from './state.js';
 
 const chartRegistry = new Map();
+const MAX_CATEGORY_BARS = 10;
+const AXIS_LABEL_MAX_CHARS = 24;
+
+function truncateAxisLabel(label, maxLen = AXIS_LABEL_MAX_CHARS) {
+  const str = String(label || '');
+  return str.length > maxLen ? `${str.slice(0, maxLen - 1).trimEnd()}…` : str;
+}
 
 export function destroyChart(key) {
   const existing = chartRegistry.get(key);
@@ -23,29 +31,25 @@ export function destroyAllCharts() {
   }
 }
 
-export function renderDashboardCharts() {
-  if (typeof window.Chart === 'undefined') return;
-  renderCategoryStockChart();
-  renderLoanStatusChart();
-}
-
 /**
- * Chart 1: Stock Availability vs. Checked-Out by Category (Top 10 + Other)
+ * Computes sorted category stock aggregates for both the bar chart and the
+ * "Other Categories" summary strip / searchable modal.
  */
-function renderCategoryStockChart() {
-  const canvas = document.getElementById('chart-category-stock');
-  const emptyEl = document.getElementById('chart-category-empty');
-  if (!canvas) return;
-
-  destroyChart('categoryStock');
-
+export function computeCategoryStockSummary(maxBars = MAX_CATEGORY_BARS) {
   const showPoolSplit = canSeePoolSplit();
   const rawBuckets = new Map();
 
   state.inventory.forEach((item) => {
     const cat = item.category || 'Uncategorized';
     if (!rawBuckets.has(cat)) {
-      rawBuckets.set(cat, { available: 0, checkedOut: 0, total: 0, skus: 0, bulkSkus: 0 });
+      rawBuckets.set(cat, {
+        category: cat,
+        available: 0,
+        checkedOut: 0,
+        total: 0,
+        skus: 0,
+        bulkSkus: 0,
+      });
     }
     const b = rawBuckets.get(cat);
     b.skus += 1;
@@ -62,38 +66,93 @@ function renderCategoryStockChart() {
     b.total += total;
   });
 
-  if (rawBuckets.size === 0) {
+  const sorted = Array.from(rawBuckets.values()).sort(
+    (a, b) => b.total - a.total || b.skus - a.skus || a.category.localeCompare(b.category)
+  );
+
+  const allTotalUnits = sorted.reduce((sum, entry) => sum + entry.total, 0);
+  const top = sorted.slice(0, maxBars);
+  const otherCategories = sorted.slice(maxBars);
+
+  const otherAvailable = otherCategories.reduce((sum, c) => sum + c.available, 0);
+  const otherCheckedOut = otherCategories.reduce((sum, c) => sum + c.checkedOut, 0);
+  const otherTotal = otherCategories.reduce((sum, c) => sum + c.total, 0);
+  const otherSkus = otherCategories.reduce((sum, c) => sum + c.skus, 0);
+  const otherBulkSkus = otherCategories.reduce((sum, c) => sum + c.bulkSkus, 0);
+
+  const otherSharePct =
+    allTotalUnits > 0 ? Math.round((otherTotal / allTotalUnits) * 100) : 0;
+  const availableRatioPct =
+    otherTotal > 0 ? Math.round((otherAvailable / otherTotal) * 100) : otherSkus > 0 ? 100 : 0;
+  const checkedOutRatioPct = otherTotal > 0 ? Math.max(0, 100 - availableRatioPct) : 0;
+
+  return {
+    totalCategoryCount: sorted.length,
+    allTotalUnits,
+    top,
+    otherCategories,
+    otherTotals: {
+      categoryCount: otherCategories.length,
+      available: otherAvailable,
+      checkedOut: otherCheckedOut,
+      total: otherTotal,
+      skus: otherSkus,
+      bulkSkus: otherBulkSkus,
+      sharePct: otherSharePct,
+      availableRatioPct,
+      checkedOutRatioPct,
+    },
+  };
+}
+
+export function renderDashboardCharts() {
+  if (typeof window.Chart === 'undefined') return;
+  renderCategoryStockChart();
+  renderLoanStatusChart();
+}
+
+/**
+ * Chart 1: Stock Availability vs. Checked-Out by Category
+ *  - Plots Top 10 individual categories by default so y-axis auto-scales cleanly
+ *  - Optionally includes combined "Other" bar when state.dashboardChart.includeOtherInChart is ON
+ *  - Truncates x-axis labels to ~24 chars with "…" while showing full name + exact stats on hover
+ */
+export function renderCategoryStockChart() {
+  if (typeof window.Chart === 'undefined') return;
+  const canvas = document.getElementById('chart-category-stock');
+  const emptyEl = document.getElementById('chart-category-empty');
+  if (!canvas) return;
+
+  destroyChart('categoryStock');
+
+  const summary = computeCategoryStockSummary(MAX_CATEGORY_BARS);
+
+  if (summary.totalCategoryCount === 0) {
     if (emptyEl) emptyEl.classList.remove('hidden');
     canvas.classList.add('hidden');
     return;
   }
 
-  // Sort by SKU/total capacity and cap to top 10 + "Other" for crisp readability with 886+ items
-  const sorted = Array.from(rawBuckets.entries()).sort(
-    (a, b) => b[1].total - a[1].total || b[1].skus - a[1].skus
-  );
-  const buckets = new Map();
-  const MAX_BARS = 10;
-
-  sorted.slice(0, MAX_BARS).forEach(([cat, stats]) => buckets.set(cat, stats));
-  if (sorted.length > MAX_BARS) {
-    const other = { available: 0, checkedOut: 0, total: 0, skus: 0, bulkSkus: 0 };
-    sorted.slice(MAX_BARS).forEach(([, stats]) => {
-      other.available += stats.available;
-      other.checkedOut += stats.checkedOut;
-      other.total += stats.total;
-      other.skus += stats.skus;
-      other.bulkSkus += stats.bulkSkus;
+  const includeOther = Boolean(state.dashboardChart?.includeOtherInChart);
+  const plotted = [...summary.top];
+  if (includeOther && summary.otherCategories.length > 0) {
+    plotted.push({
+      category: `Other (${summary.otherTotals.categoryCount} categories)`,
+      available: summary.otherTotals.available,
+      checkedOut: summary.otherTotals.checkedOut,
+      total: summary.otherTotals.total,
+      skus: summary.otherTotals.skus,
+      bulkSkus: summary.otherTotals.bulkSkus,
+      isOtherBucket: true,
     });
-    buckets.set(`Other (${sorted.length - MAX_BARS})`, other);
   }
 
   if (emptyEl) emptyEl.classList.add('hidden');
   canvas.classList.remove('hidden');
 
-  const labels = Array.from(buckets.keys());
-  const availableSeries = labels.map((l) => buckets.get(l).available);
-  const checkedOutSeries = labels.map((l) => buckets.get(l).checkedOut);
+  const labels = plotted.map((entry) => entry.category);
+  const availableSeries = plotted.map((entry) => entry.available);
+  const checkedOutSeries = plotted.map((entry) => entry.checkedOut);
 
   const chart = new window.Chart(canvas.getContext('2d'), {
     type: 'bar',
@@ -146,12 +205,23 @@ function renderCategoryStockChart() {
           padding: 10,
           cornerRadius: 8,
           callbacks: {
+            title(items) {
+              const idx = items[0]?.dataIndex;
+              return plotted[idx]?.category || items[0]?.label || '';
+            },
+            label(ctx) {
+              const val = Number(ctx.parsed?.y || 0);
+              return ` ${ctx.dataset.label}: ${val.toLocaleString()}`;
+            },
             afterBody(items) {
-              const cat = items[0]?.label;
-              const stats = buckets.get(cat);
+              const idx = items[0]?.dataIndex;
+              const stats = plotted[idx];
               if (!stats) return '';
               const bulkNote = stats.bulkSkus > 0 ? ` · ${stats.bulkSkus} BULK` : '';
-              return `Tracked Units: ${stats.total} (${stats.skus} SKUs${bulkNote})`;
+              return [
+                `Total Units: ${stats.total.toLocaleString()}`,
+                `SKUs: ${stats.skus.toLocaleString()}${bulkNote}`,
+              ];
             },
           },
         },
@@ -164,6 +234,11 @@ function renderCategoryStockChart() {
             color: '#475569',
             maxRotation: 35,
             minRotation: 0,
+            autoSkip: false,
+            callback(value) {
+              const rawLabel = this.getLabelForValue(value);
+              return truncateAxisLabel(rawLabel, AXIS_LABEL_MAX_CHARS);
+            },
             font: {
               family: "'Plus Jakarta Sans', system-ui, sans-serif",
               size: 11,

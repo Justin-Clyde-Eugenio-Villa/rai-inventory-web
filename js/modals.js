@@ -45,6 +45,13 @@ export function closeModal(modalId) {
   const modal = document.getElementById(modalId);
   if (!modal) return;
   modal.classList.add('hidden');
+  if (modalId === 'modal-action') {
+    const content = document.getElementById('modal-action-content');
+    if (content) {
+      content.classList.remove('max-w-2xl');
+      content.classList.add('max-w-lg');
+    }
+  }
   const anyStillOpen = document.querySelector('.rai-modal:not(.hidden)');
   const loginOpen = !document.getElementById('auth-login-overlay')?.classList.contains('hidden');
   if (!anyStillOpen && !loginOpen) {
@@ -1352,4 +1359,163 @@ export function openStockEditorModal(itemId = null, notify) {
   document.body.classList.add('overflow-hidden');
   bindPhotoUploader('stock', notify);
   refreshIcons();
+}
+
+/* =========================================================================
+ * 9. OTHER CATEGORIES SEARCHABLE BREAKDOWN MODAL (Dashboard Chart)
+ * ========================================================================= */
+
+export function openOtherCategoriesModal(otherCategories = [], otherTotals = {}) {
+  const modal = document.getElementById('modal-action');
+  const content = document.getElementById('modal-action-content');
+  if (!modal || !content) return;
+
+  content.classList.remove('max-w-lg');
+  content.classList.add('max-w-2xl');
+
+  const count = otherCategories.length;
+  const totalAvail = Number(otherTotals.available || 0);
+  const totalOut = Number(otherTotals.checkedOut || 0);
+  const totalUnits = Number(otherTotals.total || 0);
+  const totalSkus = Number(otherTotals.skus || 0);
+
+  content.innerHTML = `
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F97316] text-white">Remaining Categories</span>
+          <span class="font-mono-code text-[11px] font-bold text-amber-900">${count} categories · ${totalSkus.toLocaleString()} SKUs</span>
+        </div>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Other Categories Stock Breakdown</h3>
+      </div>
+      <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <div class="p-4 sm:p-5 space-y-3.5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div class="relative flex-1">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          <input
+            type="search"
+            id="other-cat-search-input"
+            placeholder="Search remaining categories…"
+            class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+          />
+        </div>
+        <span id="other-cat-match-count" class="text-[11px] font-mono-code font-semibold text-slate-500 shrink-0">
+          Showing ${count} of ${count}
+        </span>
+      </div>
+
+      <div class="border border-slate-200 rounded-xl overflow-hidden">
+        <div class="max-h-[54vh] overflow-y-auto overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+              <tr>
+                <th class="py-2.5 px-3.5">Category</th>
+                <th class="py-2.5 px-2.5 text-right">SKUs</th>
+                <th class="py-2.5 px-2.5 text-right text-[#EA580C]">Available</th>
+                <th class="py-2.5 px-2.5 text-right text-[#D97706]">Checked Out</th>
+                <th class="py-2.5 px-3.5 text-right text-slate-700">Total</th>
+              </tr>
+            </thead>
+            <tbody id="other-cat-table-body" class="divide-y divide-slate-100 bg-white"></tbody>
+            <tfoot id="other-cat-table-foot" class="sticky bottom-0 bg-orange-50/90 border-t border-orange-200 font-extrabold text-slate-900">
+              <tr>
+                <td class="py-2.5 px-3.5">Total (${count} categories)</td>
+                <td class="py-2.5 px-2.5 text-right font-mono-code">${totalSkus.toLocaleString()}</td>
+                <td class="py-2.5 px-2.5 text-right font-mono-code text-[#EA580C]">${totalAvail.toLocaleString()}</td>
+                <td class="py-2.5 px-2.5 text-right font-mono-code text-[#D97706]">${totalOut.toLocaleString()}</td>
+                <td class="py-2.5 px-3.5 text-right font-mono-code">${totalUnits.toLocaleString()}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-end pt-1">
+        <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+          Close
+        </button>
+      </div>
+    </div>
+  `;
+
+  const tbody = document.getElementById('other-cat-table-body');
+  const tfoot = document.getElementById('other-cat-table-foot');
+  const matchCountEl = document.getElementById('other-cat-match-count');
+  const searchInput = document.getElementById('other-cat-search-input');
+
+  const renderRows = (query = '') => {
+    const q = query.trim().toLowerCase();
+    const rows = q
+      ? otherCategories.filter((c) => c.category.toLowerCase().includes(q))
+      : otherCategories;
+
+    if (matchCountEl) {
+      matchCountEl.textContent = `Showing ${rows.length} of ${count}`;
+    }
+
+    if (!tbody) return;
+    if (rows.length === 0) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="5" class="py-8 px-4 text-center text-xs text-slate-400">
+            No remaining categories match "${escapeHtml(query)}".
+          </td>
+        </tr>
+      `;
+    } else {
+      tbody.innerHTML = rows
+        .map((c) => {
+          const bulkTag =
+            c.bulkSkus > 0
+              ? ` <span class="ml-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200">${c.bulkSkus} BULK</span>`
+              : '';
+          return `
+            <tr class="hover:bg-orange-50/40 transition-colors">
+              <td class="py-2.5 px-3.5 font-semibold text-slate-800">
+                <button
+                  type="button"
+                  data-jump-category="${escapeHtml(c.category)}"
+                  class="text-left hover:text-[#EA580C] hover:underline focus:outline-none"
+                  title="Browse ${escapeHtml(c.category)} in Catalog"
+                >${escapeHtml(c.category)}</button>${bulkTag}
+              </td>
+              <td class="py-2.5 px-2.5 text-right font-mono-code text-slate-600">${c.skus.toLocaleString()}</td>
+              <td class="py-2.5 px-2.5 text-right font-mono-code font-bold text-[#EA580C]">${c.available.toLocaleString()}</td>
+              <td class="py-2.5 px-2.5 text-right font-mono-code font-semibold text-[#D97706]">${c.checkedOut.toLocaleString()}</td>
+              <td class="py-2.5 px-3.5 text-right font-mono-code font-extrabold text-slate-900">${c.total.toLocaleString()}</td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+
+    if (tfoot) {
+      const fSkus = rows.reduce((s, c) => s + c.skus, 0);
+      const fAvail = rows.reduce((s, c) => s + c.available, 0);
+      const fOut = rows.reduce((s, c) => s + c.checkedOut, 0);
+      const fTotal = rows.reduce((s, c) => s + c.total, 0);
+      tfoot.innerHTML = `
+        <tr>
+          <td class="py-2.5 px-3.5">${q ? `Filtered (${rows.length})` : `Total (${count} categories)`}</td>
+          <td class="py-2.5 px-2.5 text-right font-mono-code">${fSkus.toLocaleString()}</td>
+          <td class="py-2.5 px-2.5 text-right font-mono-code text-[#EA580C]">${fAvail.toLocaleString()}</td>
+          <td class="py-2.5 px-2.5 text-right font-mono-code text-[#D97706]">${fOut.toLocaleString()}</td>
+          <td class="py-2.5 px-3.5 text-right font-mono-code">${fTotal.toLocaleString()}</td>
+        </tr>
+      `;
+    }
+  };
+
+  renderRows('');
+  searchInput?.addEventListener('input', (e) => renderRows(e.target.value));
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
+  setTimeout(() => searchInput?.focus(), 60);
 }

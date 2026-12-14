@@ -79,7 +79,12 @@ import {
   getRoleBadgeClasses,
   getStandingBadgeClasses,
 } from './auth.js';
-import { renderDashboardCharts, destroyAllCharts } from './charts.js';
+import {
+  renderDashboardCharts,
+  renderCategoryStockChart,
+  computeCategoryStockSummary,
+  destroyAllCharts,
+} from './charts.js';
 import {
   openQrModal,
   closeQrModal,
@@ -113,6 +118,7 @@ import {
   openResolveCorrectiveModal,
   openBorrowerCorrectiveModal,
   openStockEditorModal,
+  openOtherCategoriesModal,
 } from './modals.js';
 
 /* =========================================================================
@@ -985,6 +991,10 @@ function renderDashboardView(container) {
   const chartScopedLogs = admin
     ? state.borrow_logs
     : state.borrow_logs.filter((l) => l.is_mine === true);
+  const catSummary = computeCategoryStockSummary(10);
+  const otherCats = catSummary.otherCategories;
+  const other = catSummary.otherTotals;
+  const includeOther = Boolean(state.dashboardChart?.includeOtherInChart);
 
   let kpiCards = [];
   if (admin) {
@@ -1289,16 +1299,86 @@ function renderDashboardView(container) {
           <div class="flex items-center justify-between gap-2 mb-4">
             <div>
               <h2 class="text-sm sm:text-base font-extrabold text-slate-900">Stock Availability by Category</h2>
-              <p class="text-xs text-slate-500">${admin ? 'Top categories (Public + Reserved pools)' : 'Top categories by available equipment'}</p>
+              <p class="text-xs text-slate-500">
+                ${
+                  otherCats.length > 0
+                    ? admin
+                      ? 'Top 10 categories (Public + Reserved pools)'
+                      : 'Top 10 categories by available equipment'
+                    : admin
+                      ? 'All categories (Public + Reserved pools)'
+                      : 'All categories by available equipment'
+                }
+              </p>
             </div>
-            <span class="text-[11px] font-mono-code font-semibold px-2.5 py-1 rounded-lg bg-orange-50 text-[#EA580C] border border-orange-200">
-              ${state.inventory.length} SKUs
+            <span class="text-[11px] font-mono-code font-semibold px-2.5 py-1 rounded-lg bg-orange-50 text-[#EA580C] border border-orange-200 shrink-0">
+              ${state.inventory.length.toLocaleString()} SKUs
             </span>
           </div>
           <div class="relative h-[265px] w-full">
             <canvas id="chart-category-stock"></canvas>
             <div id="chart-category-empty" class="hidden absolute inset-0 flex items-center justify-center text-xs text-slate-400">No inventory data.</div>
           </div>
+          ${
+            otherCats.length > 0
+              ? `
+                <div class="mt-3.5 pt-3 border-t border-slate-100">
+                  <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 px-3.5 py-2.5 space-y-2">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+                          <span class="font-extrabold text-slate-800">Other (${other.categoryCount} categories)</span>
+                          <span class="text-slate-400">·</span>
+                          <span class="text-slate-600"><strong class="font-mono-code text-[#EA580C]">${other.available.toLocaleString()}</strong> available</span>
+                          <span class="text-slate-400">·</span>
+                          <span class="text-slate-600"><strong class="font-mono-code text-[#D97706]">${other.checkedOut.toLocaleString()}</strong> checked out</span>
+                          <span class="text-slate-400">·</span>
+                          <span class="font-mono-code font-semibold text-slate-700">${other.sharePct}% of total units</span>
+                          <span class="text-slate-400">·</span>
+                          <span class="font-mono-code font-semibold text-slate-600">${other.skus.toLocaleString()} SKUs</span>
+                        </div>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          data-action="open-other-categories"
+                          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-orange-200 bg-white hover:bg-orange-50 text-[#EA580C] text-[11px] font-bold transition shadow-sm"
+                        >
+                          <span>View all ${other.categoryCount}</span>
+                          <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
+                        </button>
+                        <label
+                          for="toggle-include-other-chart"
+                          class="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                          title="Temporarily plot the combined Other bucket alongside the Top 10 categories"
+                        >
+                          <span class="relative inline-flex items-center">
+                            <input
+                              type="checkbox"
+                              id="toggle-include-other-chart"
+                              role="switch"
+                              aria-checked="${includeOther ? 'true' : 'false'}"
+                              ${includeOther ? 'checked' : ''}
+                              class="sr-only peer"
+                            />
+                            <span class="w-9 h-5 rounded-full bg-slate-300 peer-checked:bg-[#F97316] transition-colors block relative after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:w-4 after:h-4 after:rounded-full after:bg-white after:shadow-sm after:transition-transform peer-checked:after:translate-x-4"></span>
+                          </span>
+                          <span class="text-[11px] font-semibold text-slate-600">Include Other in chart</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div
+                      class="h-1.5 w-full rounded-full bg-slate-200/80 overflow-hidden flex"
+                      title="Other categories: ${other.available.toLocaleString()} available (${other.availableRatioPct}%) · ${other.checkedOut.toLocaleString()} checked out (${other.checkedOutRatioPct}%)"
+                    >
+                      <div class="h-full bg-[#F97316]" style="width: ${other.availableRatioPct}%"></div>
+                      <div class="h-full bg-[#FCD34D]" style="width: ${other.checkedOutRatioPct}%"></div>
+                    </div>
+                  </div>
+                </div>
+              `
+              : ''
+          }
         </div>
 
         <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200/90 p-5 shadow-sm flex flex-col">
@@ -3745,6 +3825,10 @@ function bindGlobalEvents() {
     } else if (t.id === 'broken-issue-filter') {
       state.brokenFilters.issueType = t.value;
       renderMainView();
+    } else if (t.id === 'toggle-include-other-chart') {
+      state.dashboardChart.includeOtherInChart = Boolean(t.checked);
+      t.setAttribute('aria-checked', t.checked ? 'true' : 'false');
+      renderCategoryStockChart();
     } else if (t.dataset.cartField) {
       updateCartItem(t.dataset.cartKey, { [t.dataset.cartField]: t.value });
     } else if (t.dataset.approvalCheck) {
@@ -3943,6 +4027,19 @@ function bindGlobalEvents() {
     // Quick Actions
     if (target.closest('[data-action="open-qr"]')) return openQrModal(handleQrDecodedItem);
     if (target.closest('[data-action="open-cart"]')) return openCartDrawer();
+    if (target.closest('[data-action="open-other-categories"]')) {
+      const summary = computeCategoryStockSummary(10);
+      openOtherCategoriesModal(summary.otherCategories, summary.otherTotals);
+      return;
+    }
+    const jumpCatBtn = target.closest('[data-jump-category]');
+    if (jumpCatBtn) {
+      const cat = jumpCatBtn.dataset.jumpCategory;
+      closeModal('modal-action');
+      state.inventoryFilters = { search: '', category: cat, location: 'all', pool: 'all', status: 'all', page: 1 };
+      setActiveTab('inventory');
+      return;
+    }
     if (target.closest('[data-action="retry-sync"]')) {
       if (!state.authConfig.loaded) bootstrapApp();
       else loadDashboard({ refresh: true });

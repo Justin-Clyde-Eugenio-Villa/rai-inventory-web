@@ -129,6 +129,11 @@ export const state = {
     issueType: 'all', // 'all' | 'Damaged' | 'Lost'
   },
 
+  // Dashboard category chart options
+  dashboardChart: {
+    includeOtherInChart: false,
+  },
+
   // AI Assistant drawer
   ai: {
     isOpen: false,
