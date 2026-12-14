@@ -2,10 +2,10 @@
  * RAI Inventory Web App — Chart.js Dashboard Visualizers (v3)
  * ---------------------------------------------------------------------------
  * Handles 886+ real items cleanly (top 10 categories + "Other" bucket) and
- * visualizes the full 10-stage loan lifecycle with clean destroy/re-render.
+ * visualizes the full loan status lifecycle with clean destroy/re-render.
  */
 
-import { state, canSeeReservedPool, getVisibleStockCounts } from './state.js';
+import { state, isAdmin, canSeePoolSplit, getVisibleStockCounts } from './state.js';
 
 const chartRegistry = new Map();
 
@@ -39,7 +39,7 @@ function renderCategoryStockChart() {
 
   destroyChart('categoryStock');
 
-  const showReserved = canSeeReservedPool();
+  const showPoolSplit = canSeePoolSplit();
   const rawBuckets = new Map();
 
   state.inventory.forEach((item) => {
@@ -53,7 +53,7 @@ function renderCategoryStockChart() {
       b.bulkSkus += 1;
       return;
     }
-    const counts = getVisibleStockCounts(item, showReserved);
+    const counts = getVisibleStockCounts(item, showPoolSplit);
     const total = Math.max(0, counts.total_qty);
     const avail = Math.max(0, Math.min(total, counts.available_qty));
     const out = Math.max(0, total - avail);
@@ -185,7 +185,7 @@ function renderCategoryStockChart() {
 }
 
 /**
- * Chart 2: 10-Stage Loan Status Breakdown (Doughnut Chart)
+ * Chart 2: Loan Status Breakdown (Doughnut Chart)
  */
 function renderLoanStatusChart() {
   const canvas = document.getElementById('chart-loan-status');
@@ -210,13 +210,17 @@ function renderLoanStatusChart() {
     Cancelled: '#CBD5E1',
   };
 
+  const scopedLogs = isAdmin()
+    ? state.borrow_logs
+    : state.borrow_logs.filter((log) => log.is_mine === true);
+
   const counts = new Map();
-  state.borrow_logs.forEach((log) => {
-    const s = log.status || 'Unknown';
+  scopedLogs.forEach((log) => {
+    const s = log.effective_status || log.status || 'Unknown';
     counts.set(s, (counts.get(s) || 0) + 1);
   });
 
-  const totalLoans = state.borrow_logs.length;
+  const totalLoans = scopedLogs.length;
   if (totalBadge) {
     totalBadge.textContent = `${totalLoans} total`;
   }

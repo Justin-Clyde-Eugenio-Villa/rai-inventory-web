@@ -1,19 +1,19 @@
 /**
- * RAI Inventory Web App — v3 Main Application Controller
+ * RAI Inventory Web App — Main Application Controller
  * ---------------------------------------------------------------------------
  * Orchestrates GIS authentication, runtime Demo Mode (`act_as_email`),
  * 4-role permissions (`effective_user.role`), paginated 886+ item catalog,
- * persistent Shopping Cart drawer, 10-stage My Requests & Loans, Stage 2
- * Approval Console (batch/selective/bulk), Admin Operations Queues (Handover,
- * Returns & Admin Takes, Inspection), Broken Inventory / Corrective Sessions,
- * SheetJS `.xlsx`/`.csv` reporting, QR scanner, and RAI AI Assistant.
+ * persistent Shopping Cart drawer, My Requests & Loans, Approval Console
+ * (batch/selective/bulk), Admin Operations Queues (All Transactions + Approval,
+ * Handover, Returns, Inspection, Active & Overdue, Completed), Broken Inventory
+ * & Corrective Sessions (including Borrower Responses), SheetJS `.xlsx`/`.csv`
+ * reporting, QR scanner, and RAI AI Assistant.
  */
 
 import { CONFIG, isAppsScriptConfigured } from './config.js';
 import {
   state,
   CATALOG_PAGE_SIZE,
-  TEN_STAGE_STATUSES,
   escapeHtml,
   sanitizeUrl,
   getDisplayImageUrl,
@@ -22,9 +22,11 @@ import {
   getEffectiveUser,
   getEffectiveRole,
   isAdmin,
+  isSupervisor,
   canApproveRequests,
-  canSeeReservedPool,
-  canViewBrokenInventory,
+  canSeePoolSplit,
+  getDefaultPoolForRole,
+  canAccessBrokenTab,
   canManageStock,
   canOperateAdminQueues,
   getExpiryInfo,
@@ -33,6 +35,8 @@ import {
   checkItemCartEligibility,
   normalizeSnapshot,
   getItemById,
+  getLoanById,
+  getMyLoans,
   isLoanEditable,
   isLoanCancellable,
   isLoanUserReturnable,
@@ -56,6 +60,7 @@ import {
   confirmReturn,
   inspectReturn,
   resolveCorrective,
+  submitBorrowerCorrectiveNote,
   askLlm,
   setAuthErrorHandler,
 } from './api.js';
@@ -89,6 +94,7 @@ import {
   removeFromCart,
   setCartMeta,
   clearCart,
+  syncCartPoolsForRole,
   updateCartBadges,
   openCartDrawer,
   closeCartDrawer,
@@ -105,6 +111,7 @@ import {
   openConfirmReturnModal,
   openInspectReturnModal,
   openResolveCorrectiveModal,
+  openBorrowerCorrectiveModal,
   openStockEditorModal,
 } from './modals.js';
 
@@ -226,7 +233,7 @@ function getAdvisorStatusBadge(status) {
 }
 
 function getPoolBadge(poolType) {
-  if (!canSeeReservedPool() && poolType === 'Reserved') return '';
+  if (!isAdmin()) return '';
   const isRes = poolType === 'Reserved';
   return `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
     isRes
@@ -493,10 +500,13 @@ async function loadDashboard({ refresh = false, silent = false } = {}) {
     // Ensure activeTab is permitted for the current effective_user.role
     enforceAllowedTabForRole();
 
-    // Prune stale selections in approval console
+    // Synchronize stored cart pool tags with current role
+    syncCartPoolsForRole();
+
+    // Prune stale selections in approval console (only Pending Approval rows may be bulk-selected)
     const pendingSet = new Set(
       state.borrow_logs
-        .filter((l) => l.status === 'Pending Approval' || l.status === 'Pending Advisor')
+        .filter((l) => l.effective_status === 'Pending Approval')
         .map((l) => l.tx_id)
     );
     state.approvalsFilters.selectedTxIds = state.approvalsFilters.selectedTxIds.filter((id) =>
@@ -544,12 +554,15 @@ function updateRefreshSpinner(spinning) {
 function isTabAllowedForCurrentRole(tab) {
   if (tab === 'approvals') return canApproveRequests();
   if (tab === 'operations') return canOperateAdminQueues();
-  if (tab === 'broken') return canViewBrokenInventory();
+  if (tab === 'broken') return true;
   return ['dashboard', 'inventory', 'loans'].includes(tab);
 }
 
 function enforceAllowedTabForRole() {
-  if (!isTabAllowedForCurrentRole(state.activeTab)) {
+  if (
+    !isTabAllowedForCurrentRole(state.activeTab) ||
+    (state.activeTab === 'broken' && !canAccessBrokenTab())
+  ) {
     state.activeTab = 'dashboard';
   }
 }
@@ -597,47 +610,48 @@ function renderFooterSync() {
 function renderNavState() {
   const admin = isAdmin();
   const approver = canApproveRequests();
-  const me = getEffectiveUser();
-  const myEmail = me?.email?.toLowerCase() || '';
+  const brokenAccess = canAccessBrokenTab();
+  const k = state.kpis;
 
   // Toggle role-gated nav buttons (both desktop & mobile)
   document.querySelectorAll('[data-role-gate]').forEach((btn) => {
     const gate = btn.dataset.roleGate;
-    const allowed = gate === 'admin' ? admin : gate === 'approver' ? approver : true;
+    const allowed =
+      gate === 'admin'
+        ? admin
+        : gate === 'approver'
+          ? approver
+          : gate === 'broken_access'
+            ? brokenAccess
+            : true;
     btn.classList.toggle('hidden', !allowed);
   });
+
+  // Contextual tab label: Admin sees "Broken", Student / Lecturer / Supervisor see "My Disputes"
+  const navBrokenLabel = document.getElementById('nav-broken-label');
+  const mobileBrokenLabel = document.getElementById('mobile-broken-label');
+  if (navBrokenLabel) navBrokenLabel.textContent = admin ? 'Broken' : 'My Disputes';
+  if (mobileBrokenLabel) mobileBrokenLabel.textContent = admin ? 'Broken' : 'Disputes';
 
   // Active tab highlight
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.tab === state.activeTab);
   });
 
-  // Live notification badges
-  const myActiveLoansCount = state.borrow_logs.filter(
-    (l) =>
-      myEmail &&
-      l.borrower_email.toLowerCase() === myEmail &&
-      ['Pending Advisor', 'Pending Approval', 'Waiting for Collection', 'Active', 'Overdue'].includes(l.status)
-  ).length;
+  // Exact backend notification badges (automatically hidden when 0)
+  const myLoansBadge = parseNumber(k.my_loans_badge, 0);
+  const approvalsBadge = approver ? parseNumber(k.approvals_badge, 0) : 0;
+  const opsBadge = admin ? parseNumber(k.ops_badge, 0) : 0;
+  const brokenBadge = brokenAccess ? parseNumber(k.broken_open, 0) : 0;
 
-  const approvalsCount = state.borrow_logs.filter(
-    (l) => l.status === 'Pending Approval' || l.status === 'Pending Advisor'
-  ).length;
-
-  const opsCount = state.borrow_logs.filter((l) =>
-    ['Waiting for Collection', 'Returned by User', 'Pending Inspection'].includes(l.status)
-  ).length;
-
-  const openBrokenCount = getEnrichedBrokenInventory().filter((b) => !b.resolved).length;
-
-  updateBadge('nav-badge-loans', myActiveLoansCount);
-  updateBadge('mobile-badge-loans', myActiveLoansCount);
-  updateBadge('nav-badge-approvals', approver ? approvalsCount : 0);
-  updateBadge('mobile-badge-approvals', approver ? approvalsCount : 0);
-  updateBadge('nav-badge-operations', admin ? opsCount : 0);
-  updateBadge('mobile-badge-operations', admin ? opsCount : 0);
-  updateBadge('nav-badge-broken', approver ? openBrokenCount : 0);
-  updateBadge('mobile-badge-broken', approver ? openBrokenCount : 0);
+  updateBadge('nav-badge-loans', myLoansBadge);
+  updateBadge('mobile-badge-loans', myLoansBadge);
+  updateBadge('nav-badge-approvals', approvalsBadge);
+  updateBadge('mobile-badge-approvals', approvalsBadge);
+  updateBadge('nav-badge-operations', opsBadge);
+  updateBadge('mobile-badge-operations', opsBadge);
+  updateBadge('nav-badge-broken', brokenBadge);
+  updateBadge('mobile-badge-broken', brokenBadge);
 }
 
 function updateBadge(id, count) {
@@ -967,99 +981,199 @@ function renderDashboardView(container) {
   const user = getEffectiveUser();
   const role = getEffectiveRole();
   const admin = isAdmin();
-  const approver = canApproveRequests();
+  const supervisor = isSupervisor();
+  const chartScopedLogs = admin
+    ? state.borrow_logs
+    : state.borrow_logs.filter((l) => l.is_mine === true);
 
-  const kpiCards = [
-    {
-      label: 'Usable SKUs',
-      value: k.total_items,
-      icon: 'boxes',
-      accent: 'text-[#F97316] bg-orange-50 border-orange-200',
-      ring: 'hover:border-orange-300',
-      nav: 'inventory:all',
-    },
-    ...(approver
-      ? [
-          {
-            label: 'Stage 2 Approvals',
-            value: k.pending_approval + k.pending_advisor,
-            icon: 'check-square',
-            accent:
-              k.pending_approval + k.pending_advisor > 0
-                ? 'text-[#D97706] bg-amber-50 border-amber-300'
-                : 'text-slate-500 bg-slate-50 border-slate-200',
-            ring: k.pending_approval > 0 ? 'border-amber-200 bg-amber-50/30' : '',
-            nav: 'approvals:all',
-          },
-        ]
-      : []),
-    ...(admin
-      ? [
-          {
-            label: 'Waiting Pickup',
-            value: k.waiting_collection,
-            icon: 'package-open',
-            accent:
-              k.waiting_collection > 0
-                ? 'text-sky-700 bg-sky-50 border-sky-200'
-                : 'text-slate-500 bg-slate-50 border-slate-200',
-            ring: '',
-            nav: 'operations:handover',
-          },
-        ]
-      : []),
-    {
-      label: 'Active Loans',
-      value: k.active_loans,
-      icon: 'package-check',
-      accent: 'text-[#EA580C] bg-orange-50 border-orange-200',
-      ring: 'hover:border-orange-300',
-      nav: admin ? 'operations:returns' : 'loans:Active',
-    },
-    {
-      label: 'Overdue',
-      value: k.overdue_loans,
-      icon: 'clock-alert',
-      accent: k.overdue_loans > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
-      ring: k.overdue_loans > 0 ? 'border-red-200 bg-red-50/30' : '',
-      nav: admin ? 'operations:returns' : 'loans:Overdue',
-    },
-    ...(admin
-      ? [
-          {
-            label: 'Returns / Inspect',
-            value: k.returned_by_user + k.pending_inspection,
-            icon: 'clipboard-check',
-            accent:
-              k.returned_by_user + k.pending_inspection > 0
-                ? 'text-indigo-700 bg-indigo-50 border-indigo-200'
-                : 'text-slate-500 bg-slate-50 border-slate-200',
-            ring: '',
-            nav: k.pending_inspection > 0 ? 'operations:inspection' : 'operations:returns',
-          },
-        ]
-      : []),
-    ...(approver
-      ? [
-          {
-            label: 'Broken / Open',
-            value: k.open_broken,
-            icon: 'wrench',
-            accent: k.open_broken > 0 ? 'text-violet-700 bg-violet-50 border-violet-200' : 'text-slate-500 bg-slate-50 border-slate-200',
-            ring: k.open_broken > 0 ? 'border-violet-200 bg-violet-50/30' : '',
-            nav: 'broken:open',
-          },
-        ]
-      : []),
-    {
-      label: 'Expiring ≤30d',
-      value: k.expiring_soon,
-      icon: 'calendar-clock',
-      accent: k.expiring_soon > 0 ? 'text-[#F59E0B] bg-amber-50 border-amber-300' : 'text-slate-500 bg-slate-50 border-slate-200',
-      ring: '',
-      nav: 'inventory:expiring',
-    },
-  ];
+  let kpiCards = [];
+  if (admin) {
+    kpiCards = [
+      {
+        label: 'Usable SKUs',
+        value: k.total_items,
+        icon: 'boxes',
+        accent: 'text-[#F97316] bg-orange-50 border-orange-200',
+        ring: 'hover:border-orange-300',
+        nav: 'inventory:all',
+      },
+      {
+        label: 'Pending Approvals',
+        value: k.pending_approval,
+        icon: 'check-square',
+        accent:
+          k.pending_approval > 0
+            ? 'text-[#D97706] bg-amber-50 border-amber-300'
+            : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.pending_approval > 0 ? 'border-amber-200 bg-amber-50/30' : '',
+        nav: 'approvals:all',
+      },
+      {
+        label: 'Waiting Pickup',
+        value: k.waiting_collection,
+        icon: 'package-open',
+        accent:
+          k.waiting_collection > 0
+            ? 'text-sky-700 bg-sky-50 border-sky-200'
+            : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: '',
+        nav: 'operations:handover',
+      },
+      {
+        label: 'Active Loans',
+        value: k.active_loans,
+        icon: 'package-check',
+        accent: 'text-[#EA580C] bg-orange-50 border-orange-200',
+        ring: 'hover:border-orange-300',
+        nav: 'operations:active:Active',
+      },
+      {
+        label: 'Overdue',
+        value: k.overdue_loans,
+        icon: 'clock-alert',
+        accent: k.overdue_loans > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.overdue_loans > 0 ? 'border-red-200 bg-red-50/30' : '',
+        nav: 'operations:active:Overdue',
+      },
+      {
+        label: 'Returns / Inspect',
+        value: k.returned_by_user + k.pending_inspection,
+        icon: 'clipboard-check',
+        accent:
+          k.returned_by_user + k.pending_inspection > 0
+            ? 'text-indigo-700 bg-indigo-50 border-indigo-200'
+            : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: '',
+        nav: k.pending_inspection > 0 ? 'operations:inspection' : 'operations:returns',
+      },
+      {
+        label: 'Open Broken / Corrective',
+        value: k.broken_open,
+        icon: 'wrench',
+        accent:
+          k.broken_open > 0
+            ? 'text-violet-700 bg-violet-50 border-violet-200'
+            : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.broken_open > 0 ? 'border-violet-200 bg-violet-50/30' : '',
+        nav: 'broken:open',
+      },
+      {
+        label: 'Expiring ≤30d',
+        value: k.expiring_soon,
+        icon: 'calendar-clock',
+        accent: k.expiring_soon > 0 ? 'text-[#F59E0B] bg-amber-50 border-amber-300' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: '',
+        nav: 'inventory:expiring',
+      },
+    ];
+  } else if (supervisor) {
+    kpiCards = [
+      {
+        label: 'Usable SKUs',
+        value: k.total_items,
+        icon: 'boxes',
+        accent: 'text-[#F97316] bg-orange-50 border-orange-200',
+        ring: 'hover:border-orange-300',
+        nav: 'inventory:all',
+      },
+      {
+        label: 'Pending Approvals',
+        value: k.pending_approval,
+        icon: 'check-square',
+        accent:
+          k.pending_approval > 0
+            ? 'text-[#D97706] bg-amber-50 border-amber-300'
+            : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.pending_approval > 0 ? 'border-amber-200 bg-amber-50/30' : '',
+        nav: 'approvals:all',
+      },
+      {
+        label: 'My Active Loans',
+        value: k.active_loans,
+        icon: 'package-check',
+        accent: k.active_loans > 0 ? 'text-[#EA580C] bg-orange-50 border-orange-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: 'hover:border-orange-300',
+        nav: 'loans:active_overdue:Active',
+      },
+      {
+        label: 'My Overdue',
+        value: k.overdue_loans,
+        icon: 'clock-alert',
+        accent: k.overdue_loans > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.overdue_loans > 0 ? 'border-red-200 bg-red-50/30' : '',
+        nav: 'loans:active_overdue:Overdue',
+      },
+      {
+        label: 'My Open Disputes',
+        value: k.broken_open,
+        icon: 'alert-triangle',
+        accent: k.broken_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.broken_open > 0 ? 'border-red-200 bg-red-50/30' : '',
+        nav: 'broken:open',
+      },
+      {
+        label: 'Expiring ≤30d',
+        value: k.expiring_soon,
+        icon: 'calendar-clock',
+        accent: k.expiring_soon > 0 ? 'text-[#F59E0B] bg-amber-50 border-amber-300' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: '',
+        nav: 'inventory:expiring',
+      },
+    ];
+  } else {
+    // Lecturer & Student: personal KPIs scoped strictly to tx.is_mine === true
+    const myPendingTotal = k.pending_approval + k.pending_advisor;
+    kpiCards = [
+      {
+        label: 'Usable SKUs',
+        value: k.total_items,
+        icon: 'boxes',
+        accent: 'text-[#F97316] bg-orange-50 border-orange-200',
+        ring: 'hover:border-orange-300',
+        nav: 'inventory:all',
+      },
+      {
+        label: 'My Active Loans',
+        value: k.active_loans,
+        icon: 'package-check',
+        accent: k.active_loans > 0 ? 'text-[#EA580C] bg-orange-50 border-orange-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: 'hover:border-orange-300',
+        nav: 'loans:active_overdue:Active',
+      },
+      {
+        label: 'My Overdue',
+        value: k.overdue_loans,
+        icon: 'clock-alert',
+        accent: k.overdue_loans > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.overdue_loans > 0 ? 'border-red-200 bg-red-50/30' : '',
+        nav: 'loans:active_overdue:Overdue',
+      },
+      {
+        label: 'My Pending Requests',
+        value: myPendingTotal,
+        icon: 'hourglass',
+        accent: myPendingTotal > 0 ? 'text-[#D97706] bg-amber-50 border-amber-300' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: myPendingTotal > 0 ? 'border-amber-200 bg-amber-50/30' : '',
+        nav: 'loans:pending',
+      },
+      {
+        label: 'My Open Disputes',
+        value: k.broken_open,
+        icon: 'alert-triangle',
+        accent: k.broken_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.broken_open > 0 ? 'border-red-200 bg-red-50/30' : '',
+        nav: 'broken:open',
+      },
+      {
+        label: 'Expiring ≤30d',
+        value: k.expiring_soon,
+        icon: 'calendar-clock',
+        accent: k.expiring_soon > 0 ? 'text-[#F59E0B] bg-amber-50 border-amber-300' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: '',
+        nav: 'inventory:expiring',
+      },
+    ];
+  }
 
   const urgencyStyles = {
     critical: { row: 'border-l-4 border-l-red-500 bg-red-50/40 hover:bg-red-50/75', pill: 'bg-red-100 text-red-800 border-red-200' },
@@ -1090,12 +1204,10 @@ function renderDashboardView(container) {
           <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
             ${
               admin
-                ? 'Full 10-stage lab operations, Public/Reserved stock control, inspection queues, corrective resolution & Excel reporting.'
-                : approver
-                  ? 'Supervisor approval console (selective & bulk), Public/Reserved catalog visibility, and read-only Broken Inventory.'
-                  : canSeeReservedPool()
-                    ? 'Browse Public & Reserved lab equipment pools, submit multi-item carts, and track your 10-stage loan status.'
-                    : 'Browse Public lab equipment, build multi-item carts with optional advisor confirmation, and manage your loans.'
+                ? 'Full lab operations, Public/Reserved stock control, handover & inspection queues, corrective sessions, and Excel reporting.'
+                : supervisor
+                  ? 'Supervisor approval console (selective & bulk), lab equipment catalog browsing, and personal loan tracking.'
+                  : 'Browse available lab equipment, build multi-item request carts, and track your active loans.'
             }
           </p>
         </div>
@@ -1153,7 +1265,7 @@ function renderDashboardView(container) {
       </section>
 
       <!-- Responsive KPI Strip -->
-      <section class="grid grid-cols-2 sm:grid-cols-4 ${kpiCards.length >= 7 ? 'lg:grid-cols-8' : 'lg:grid-cols-4'} gap-3">
+      <section class="grid grid-cols-2 sm:grid-cols-3 ${kpiCards.length >= 7 ? 'lg:grid-cols-8' : 'lg:grid-cols-6'} gap-3">
         ${kpiCards
           .map(
             (c) => `
@@ -1177,7 +1289,7 @@ function renderDashboardView(container) {
           <div class="flex items-center justify-between gap-2 mb-4">
             <div>
               <h2 class="text-sm sm:text-base font-extrabold text-slate-900">Stock Availability by Category</h2>
-              <p class="text-xs text-slate-500">Top categories (${canSeeReservedPool() ? 'Public + Reserved' : 'Public pool only'})</p>
+              <p class="text-xs text-slate-500">${admin ? 'Top categories (Public + Reserved pools)' : 'Top categories by available equipment'}</p>
             </div>
             <span class="text-[11px] font-mono-code font-semibold px-2.5 py-1 rounded-lg bg-orange-50 text-[#EA580C] border border-orange-200">
               ${state.inventory.length} SKUs
@@ -1192,11 +1304,11 @@ function renderDashboardView(container) {
         <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200/90 p-5 shadow-sm flex flex-col">
           <div class="flex items-center justify-between gap-2 mb-4">
             <div>
-              <h2 class="text-sm sm:text-base font-extrabold text-slate-900">10-Stage Loan Breakdown</h2>
-              <p class="text-xs text-slate-500">Live status distribution across requests &amp; loans</p>
+              <h2 class="text-sm sm:text-base font-extrabold text-slate-900">Loan Status Breakdown</h2>
+              <p class="text-xs text-slate-500">${admin ? 'Live status distribution across department loans' : 'Live status distribution across your requests &amp; loans'}</p>
             </div>
             <span id="chart-loan-total" class="text-[11px] font-mono-code font-semibold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
-              ${state.borrow_logs.length} total
+              ${chartScopedLogs.length} total
             </span>
           </div>
           <div class="relative h-[265px] w-full">
@@ -1263,18 +1375,18 @@ function renderDashboardView(container) {
 function getFilteredInventory() {
   const { search, category, location, pool, status } = state.inventoryFilters;
   const q = search.trim().toLowerCase();
-  const showReserved = canSeeReservedPool();
+  const showPoolSplit = canSeePoolSplit();
 
   return state.inventory.filter((item) => {
     if (category !== 'all' && item.category !== category) return false;
     if (location !== 'all' && item.location !== location) return false;
 
     if (pool === 'bulk' && !item.is_bulk) return false;
-    if (pool === 'Public' && !item.is_bulk && item.public_total_qty <= 0 && item.public_available_qty <= 0) return false;
-    if (pool === 'Reserved' && (!showReserved || (item.reserved_total_qty <= 0 && item.reserved_available_qty <= 0))) return false;
+    if (showPoolSplit && pool === 'Public' && !item.is_bulk && item.public_total_qty <= 0 && item.public_available_qty <= 0) return false;
+    if (showPoolSplit && pool === 'Reserved' && item.reserved_total_qty <= 0 && item.reserved_available_qty <= 0) return false;
 
     const expiry = getExpiryInfo(item);
-    const stock = getStockStatus(item, showReserved);
+    const stock = getStockStatus(item, showPoolSplit);
     if (status === 'available' && !item.is_bulk && (stock === 'out_of_stock' || stock === 'expired' || stock === 'inactive')) return false;
     if (status === 'low_stock' && stock !== 'low_stock') return false;
     if (status === 'expiring' && expiry.state !== 'expiring_7d' && expiry.state !== 'expiring_30d') return false;
@@ -1290,7 +1402,7 @@ function getFilteredInventory() {
 }
 
 function renderInventoryView(container) {
-  const showReserved = canSeeReservedPool();
+  const showPoolSplit = canSeePoolSplit();
   const admin = canManageStock();
   const categories = Array.from(new Set(state.inventory.map((i) => i.category).filter(Boolean))).sort();
   const locations = Array.from(new Set(state.inventory.map((i) => i.location).filter(Boolean))).sort();
@@ -1310,7 +1422,11 @@ function renderInventoryView(container) {
           <div>
             <h1 class="text-xl font-extrabold tracking-tight text-slate-900">Usable Inventory Catalog</h1>
             <p class="text-xs sm:text-sm text-slate-500">
-              ${showReserved ? 'Showing Public &amp; Reserved pools.' : 'Showing Public pool equipment.'} Add items to your Request Cart or scan QR labels.
+              ${
+                showPoolSplit
+                  ? 'Showing Public &amp; Reserved pools. Add items to your Request Cart or scan QR labels.'
+                  : 'Browse available lab equipment, add items to your Request Cart, or scan QR labels.'
+              }
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -1360,14 +1476,19 @@ function renderInventoryView(container) {
           </select>
 
           <select id="inv-filter-pool" class="md:col-span-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#F97316]">
-            <option value="all" ${state.inventoryFilters.pool === 'all' ? 'selected' : ''}>All Pools</option>
-            <option value="Public" ${state.inventoryFilters.pool === 'Public' ? 'selected' : ''}>Public Only</option>
             ${
-              showReserved
-                ? `<option value="Reserved" ${state.inventoryFilters.pool === 'Reserved' ? 'selected' : ''}>Reserved Only</option>`
-                : ''
+              showPoolSplit
+                ? `
+                  <option value="all" ${state.inventoryFilters.pool === 'all' ? 'selected' : ''}>All Pools</option>
+                  <option value="Public" ${state.inventoryFilters.pool === 'Public' ? 'selected' : ''}>Public Only</option>
+                  <option value="Reserved" ${state.inventoryFilters.pool === 'Reserved' ? 'selected' : ''}>Reserved Only</option>
+                  <option value="bulk" ${state.inventoryFilters.pool === 'bulk' ? 'selected' : ''}>BULK Items</option>
+                `
+                : `
+                  <option value="all" ${state.inventoryFilters.pool === 'all' ? 'selected' : ''}>All Items</option>
+                  <option value="bulk" ${state.inventoryFilters.pool === 'bulk' ? 'selected' : ''}>BULK Items</option>
+                `
             }
-            <option value="bulk" ${state.inventoryFilters.pool === 'bulk' ? 'selected' : ''}>BULK Items</option>
           </select>
         </div>
 
@@ -1512,15 +1633,15 @@ function renderInventoryGrid() {
 }
 
 function renderInventoryCard(item) {
-  const showReserved = canSeeReservedPool();
+  const showPoolSplit = canSeePoolSplit();
   const admin = canManageStock();
   const expiry = getExpiryInfo(item);
-  const stock = getStockStatus(item, showReserved);
-  const counts = getVisibleStockCounts(item, showReserved);
+  const stock = getStockStatus(item, showPoolSplit);
+  const counts = getVisibleStockCounts(item, showPoolSplit);
   const eligibility = checkItemCartEligibility(item);
   const thumbUrl = getDisplayImageUrl(item.photo_url, 600);
   const originalUrl = sanitizeUrl(item.photo_url);
-  const hasReservedStock = showReserved && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
+  const hasReservedStock = showPoolSplit && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
   const pct = counts.total_qty > 0 ? Math.min(100, Math.round((counts.available_qty / counts.total_qty) * 100)) : 0;
 
   const barColor =
@@ -1618,37 +1739,69 @@ function renderInventoryCard(item) {
             }
           </div>
 
-          <!-- Stock Pool Breakdown -->
+          <!-- Stock Availability (Admin ONLY sees Public/Reserved split; non-Admins see Available:) -->
           ${
             item.is_bulk
               ? `
                 <div class="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 flex items-center justify-between text-xs">
                   <span class="font-bold text-amber-900 flex items-center gap-1.5">
                     <i data-lucide="layers" class="w-3.5 h-3.5 text-[#D97706]"></i>
-                    Bulk Stock
+                    Available: <strong class="font-mono-code">BULK</strong>
                   </span>
                   <span class="text-[11px] font-semibold text-amber-800">Request any qty</span>
                 </div>
               `
-              : `
-                <div class="space-y-1.5 pt-0.5">
-                  <div class="flex flex-wrap items-center justify-between gap-1 text-xs">
-                    <span class="font-semibold text-slate-600">
-                      Public: <strong class="font-mono-code text-slate-900">${escapeHtml(item.public_available_qty)}</strong><span class="text-slate-400">/${escapeHtml(item.public_total_qty)}</span>
-                    </span>
-                    ${
-                      hasReservedStock
-                        ? `<span class="font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded text-[11px]">
-                            Reserved: <strong class="font-mono-code">${escapeHtml(item.reserved_available_qty)}</strong>/${escapeHtml(item.reserved_total_qty)}
-                          </span>`
-                        : ''
-                    }
+              : showPoolSplit
+                ? `
+                  <div class="space-y-1.5 pt-0.5">
+                    <div class="flex flex-wrap items-center justify-between gap-1 text-xs">
+                      <span class="font-semibold text-slate-600">
+                        Public: <strong class="font-mono-code text-slate-900">${escapeHtml(item.public_available_qty)}</strong><span class="text-slate-400">/${escapeHtml(item.public_total_qty)}</span>
+                      </span>
+                      ${
+                        hasReservedStock
+                          ? `<span class="font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded text-[11px]">
+                              Reserved: <strong class="font-mono-code">${escapeHtml(item.reserved_available_qty)}</strong>/${escapeHtml(item.reserved_total_qty)}
+                            </span>`
+                          : ''
+                      }
+                    </div>
+                    <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div class="h-full rounded-full ${barColor}" style="width: ${pct}%"></div>
+                    </div>
                   </div>
-                  <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div class="h-full rounded-full ${barColor}" style="width: ${pct}%"></div>
+                `
+                : `
+                  <div class="space-y-1.5 pt-0.5">
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span class="font-semibold text-slate-600">
+                        Available: <strong class="font-mono-code text-slate-900">${escapeHtml(counts.available_qty)}</strong>
+                      </span>
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                        stock === 'out_of_stock' || stock === 'expired' || stock === 'inactive'
+                          ? 'bg-red-50 text-red-700 border border-red-200'
+                          : stock === 'low_stock'
+                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      }">
+                        ${
+                          stock === 'out_of_stock'
+                            ? 'Out of Stock'
+                            : stock === 'low_stock'
+                              ? 'Low Stock'
+                              : stock === 'expired'
+                                ? 'Expired'
+                                : stock === 'inactive'
+                                  ? 'Inactive'
+                                  : 'In Stock'
+                        }
+                      </span>
+                    </div>
+                    <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div class="h-full rounded-full ${barColor}" style="width: ${pct}%"></div>
+                    </div>
                   </div>
-                </div>
-              `
+                `
           }
         </div>
       </div>
@@ -1677,17 +1830,41 @@ function renderInventoryCard(item) {
 }
 
 /* =========================================================================
- * VIEW 3: MY REQUESTS & LOANS (10-Stage Status Pills, Edit/Cancel, Return)
+ * VIEW 3: MY REQUESTS & LOANS (Strictly tx.is_mine === true, Sub-Tab Counters)
  * ========================================================================= */
 
-function renderMyLoansView(container) {
-  const me = getEffectiveUser();
-  const myEmail = me?.email?.toLowerCase() || '';
-  const myLoans = getEnrichedLoans()
-    .filter((l) => myEmail && l.borrower_email.toLowerCase() === myEmail)
-    .sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
+function categorizeMyLoanSection(loan) {
+  const s = loan.effective_status || loan.status;
+  if (s === 'Active' || s === 'Overdue') return 'active_overdue';
+  if (s === 'Pending Advisor' || s === 'Pending Approval') return 'pending';
+  if (s === 'Waiting for Collection') return 'pickup';
+  if (s === 'Returned by User' || s === 'Pending Inspection' || s === 'Pending Corrective Action') return 'returning';
+  return 'history';
+}
 
-  const statusOptions = ['all', ...TEN_STAGE_STATUSES, 'Rejected', 'Cancelled'];
+function renderMyLoansView(container) {
+  const admin = isAdmin();
+  // Strictly scoped to current effective user's own rows (tx.is_mine === true)
+  const myLoans = getMyLoans().sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
+
+  const activeOverdueRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'active_overdue');
+  const pendingRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'pending');
+  const pickupRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'pickup');
+  const returningRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'returning');
+  const historyRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'history');
+
+  const myBrokenCases = !admin ? getEnrichedBrokenInventory() : [];
+  const myOpenBroken = myBrokenCases.filter((b) => !b.is_resolved);
+
+  const section = state.loansFilters.section || 'active_overdue';
+  const sectionTabs = [
+    { id: 'active_overdue', label: 'Active & Overdue', count: activeOverdueRows.length },
+    { id: 'pending', label: 'Pending Requests', count: pendingRows.length },
+    { id: 'pickup', label: 'Ready for Pickup', count: pickupRows.length },
+    { id: 'returning', label: 'Returning / Inspection', count: returningRows.length },
+    { id: 'history', label: 'History', count: historyRows.length },
+    { id: 'all', label: 'All', count: myLoans.length },
+  ];
 
   container.innerHTML = `
     <div class="space-y-5">
@@ -1695,7 +1872,7 @@ function renderMyLoansView(container) {
         <div>
           <h1 class="text-xl font-extrabold tracking-tight text-slate-900">My Requests &amp; Loans</h1>
           <p class="text-xs sm:text-sm text-slate-500">
-            Track all 10 lifecycle stages, edit or cancel pending requests, and submit returns with photo + location proof.
+            Track your checked-out loans, pending requests, ready-for-pickup items, and return history.
           </p>
         </div>
         <button type="button" data-action="open-cart" class="btn-rai-amber inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold self-start sm:self-center">
@@ -1704,9 +1881,93 @@ function renderMyLoansView(container) {
         </button>
       </section>
 
+      ${
+        myBrokenCases.length > 0
+          ? `
+            <section class="bg-white rounded-2xl border-2 ${myOpenBroken.length > 0 ? 'border-orange-300' : 'border-emerald-200'} shadow-sm overflow-hidden">
+              <div class="px-5 py-3.5 ${myOpenBroken.length > 0 ? 'bg-gradient-to-r from-orange-50 via-amber-50/70 to-white border-b border-orange-200' : 'bg-emerald-50/60 border-b border-emerald-200'} flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-8 h-8 rounded-xl ${myOpenBroken.length > 0 ? 'bg-[#F97316]' : 'bg-emerald-600'} text-white flex items-center justify-center shadow-sm">
+                    <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+                  </div>
+                  <div>
+                    <h2 class="text-sm font-extrabold text-slate-900">My Disputes / Corrective Cases</h2>
+                    <p class="text-[11px] text-slate-600">
+                      ${
+                        myOpenBroken.length > 0
+                          ? `You have ${myOpenBroken.length} open case${myOpenBroken.length > 1 ? 's' : ''} requiring response or resolution.`
+                          : 'All of your corrective cases have been resolved.'
+                      }
+                    </p>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="font-mono-code text-xs font-extrabold px-2.5 py-1 rounded-full ${myOpenBroken.length > 0 ? 'bg-red-100 text-red-700 border border-red-200' : 'bg-emerald-100 text-emerald-800'}">
+                    ${myOpenBroken.length} open · ${myBrokenCases.length} total
+                  </span>
+                  <button type="button" data-goto-broken="open" class="px-3 py-1.5 rounded-xl border border-orange-200 bg-white hover:bg-orange-50 text-xs font-bold text-[#EA580C]">
+                    View All Cases
+                  </button>
+                </div>
+              </div>
+              ${
+                myOpenBroken.length > 0
+                  ? `<div class="divide-y divide-slate-100">
+                      ${myOpenBroken
+                        .map(
+                          (b) => `
+                          <div class="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div class="space-y-1 min-w-0">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(b.broken_id)}</span>
+                                <span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">${escapeHtml(b.issue_type)} ×${escapeHtml(b.remaining_qty || b.qty)}</span>
+                                <span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-900 border border-violet-200">${escapeHtml(b.status)}</span>
+                              </div>
+                              <p class="text-sm font-extrabold text-slate-900">${escapeHtml(b.displayName)} <span class="font-mono-code text-xs font-normal text-slate-500">(TX ${escapeHtml(b.tx_id || '—')})</span></p>
+                              ${b.borrower_action ? `<p class="text-xs text-sky-800"><strong>Your Response:</strong> ${escapeHtml(b.borrower_action)}${b.borrower_note ? ` — "${escapeHtml(b.borrower_note)}"` : ''}</p>` : ''}
+                            </div>
+                            <button type="button" data-open-borrower-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold self-start sm:self-center shrink-0">
+                              <i data-lucide="message-square-plus" class="w-3.5 h-3.5"></i>
+                              <span>${b.borrower_action || b.borrower_note ? 'Update Response' : 'Respond / Add Note'}</span>
+                            </button>
+                          </div>
+                        `
+                        )
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            </section>
+          `
+          : ''
+      }
+
       <section class="bg-white rounded-2xl border border-slate-200/90 shadow-sm overflow-hidden">
-        <div class="p-4 border-b border-slate-100 flex flex-col md:flex-row gap-3">
-          <div class="relative flex-1">
+        <!-- Section Sub-Tabs with Separate Counters -->
+        <div class="p-4 border-b border-slate-100 space-y-3">
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            ${sectionTabs
+              .map((t) => {
+                const active = section === t.id;
+                return `
+                  <button
+                    type="button"
+                    data-loans-section="${t.id}"
+                    class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      active
+                        ? 'bg-[#F97316] text-white border-[#F97316] shadow-sm'
+                        : 'bg-white text-slate-600 border-slate-200 hover:border-orange-300'
+                    }"
+                  >
+                    <span>${escapeHtml(t.label)}</span>
+                    <span class="font-mono-code text-[10px] px-1.5 py-0.5 rounded-full ${active ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-600'}">${t.count}</span>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+
+          <div class="relative">
             <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
             <input
               type="search"
@@ -1716,15 +1977,6 @@ function renderMyLoansView(container) {
               class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]"
             />
           </div>
-          <select id="loans-status-select" class="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#F97316]">
-            ${statusOptions
-              .map((s) => {
-                const count = s === 'all' ? myLoans.length : myLoans.filter((l) => l.status === s).length;
-                if (s !== 'all' && count === 0 && state.loansFilters.status !== s) return '';
-                return `<option value="${escapeHtml(s)}" ${state.loansFilters.status === s ? 'selected' : ''}>${s === 'all' ? `All Stages (${count})` : `${s} (${count})`}</option>`;
-              })
-              .join('')}
-          </select>
         </div>
 
         <div id="my-loans-list-container"></div>
@@ -1739,27 +1991,89 @@ function renderMyLoansList() {
   const listEl = document.getElementById('my-loans-list-container');
   if (!listEl) return;
 
-  const me = getEffectiveUser();
-  const myEmail = me?.email?.toLowerCase() || '';
   const q = state.loansFilters.search.trim().toLowerCase();
-  const stFilter = state.loansFilters.status;
+  const section = state.loansFilters.section || 'active_overdue';
+  const activeFilter = state.loansFilters.activeFilter || 'all';
 
-  const filtered = getEnrichedLoans()
-    .filter((l) => {
-      if (!myEmail || l.borrower_email.toLowerCase() !== myEmail) return false;
-      if (stFilter !== 'all' && l.status !== stFilter) return false;
-      if (q) {
-        const hay = `${l.tx_id} ${l.batch_id} ${l.item_id} ${l.displayName} ${l.user_notes} ${l.approval_notes}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    })
-    .sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
+  const myAllLoans = getMyLoans().sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
+
+  const searchFiltered = myAllLoans.filter((l) => {
+    if (!q) return true;
+    const hay = `${l.tx_id} ${l.batch_id} ${l.item_id} ${l.displayName} ${l.user_notes} ${l.approval_notes} ${l.effective_status}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const sectionRows =
+    section === 'all'
+      ? searchFiltered
+      : searchFiltered.filter((l) => categorizeMyLoanSection(l) === section);
+
+  const activeOnlyCount = sectionRows.filter((l) => l.effective_status === 'Active').length;
+  const overdueOnlyCount = sectionRows.filter((l) => l.effective_status === 'Overdue').length;
+
+  const filtered =
+    section === 'active_overdue' && activeFilter !== 'all'
+      ? sectionRows.filter((l) => l.effective_status === activeFilter)
+      : sectionRows;
+
+  // Sort overdue first inside active_overdue
+  if (section === 'active_overdue') {
+    filtered.sort(
+      (a, b) => (a.effective_status === 'Overdue' ? -1 : 1) - (b.effective_status === 'Overdue' ? -1 : 1)
+    );
+  }
+
+  const subFilterBar =
+    section === 'active_overdue' && (sectionRows.length > 0 || activeFilter !== 'all')
+      ? `
+        <div class="px-4 sm:px-5 py-2.5 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center gap-1.5">
+          ${[
+            { id: 'all', label: 'All Checked Out', count: sectionRows.length },
+            { id: 'Active', label: 'Active (On Time)', count: activeOnlyCount },
+            { id: 'Overdue', label: 'Overdue', count: overdueOnlyCount },
+          ]
+            .map(
+              (f) => `
+                <button
+                  type="button"
+                  data-loans-active-filter="${f.id}"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                    activeFilter === f.id
+                      ? f.id === 'Overdue'
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:border-orange-300'
+                  }"
+                >
+                  <span>${f.label}</span>
+                  <span class="font-mono-code text-[10px] px-1.5 py-0.5 rounded-full ${activeFilter === f.id ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-600'}">${f.count}</span>
+                </button>
+              `
+            )
+            .join('')}
+        </div>
+      `
+      : '';
+
+  const emptyMessages = {
+    active_overdue:
+      activeFilter === 'Active'
+        ? 'No on-time active loans right now.'
+        : activeFilter === 'Overdue'
+          ? 'No overdue loans right now.'
+          : 'No active or overdue loans right now.',
+    pending: 'No pending equipment requests.',
+    pickup: 'No items currently waiting for pickup.',
+    returning: 'No items in return confirmation or inspection.',
+    history: 'No past completed, rejected, or cancelled loans yet.',
+    all: 'No requests or loans found. Browse the Catalog to add items to your cart.',
+  };
 
   if (filtered.length === 0) {
     listEl.innerHTML = `
+      ${subFilterBar}
       <div class="p-10 text-center text-xs text-slate-500">
-        No requests or loans found. Browse the Catalog to add items to your cart.
+        ${escapeHtml(emptyMessages[section] || emptyMessages.all)}
       </div>
     `;
     refreshIcons();
@@ -1767,6 +2081,7 @@ function renderMyLoansList() {
   }
 
   listEl.innerHTML = `
+    ${subFilterBar}
     <div class="divide-y divide-slate-100">
       ${filtered
         .map((loan) => {
@@ -1781,7 +2096,7 @@ function renderMyLoansList() {
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded-md bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
                   ${loan.batch_id ? `<span class="font-mono-code text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">${escapeHtml(loan.batch_id)}</span>` : ''}
-                  ${getStageStatusBadge(loan.status)}
+                  ${getStageStatusBadge(loan.effective_status)}
                   ${getPoolBadge(loan.pool_type)}
                   ${loan.advisor_email ? getAdvisorStatusBadge(loan.advisor_status) : ''}
                 </div>
@@ -1867,12 +2182,59 @@ function renderLoanPhotoButtons(loan) {
 }
 
 /* =========================================================================
- * VIEW 4: STAGE 2 APPROVAL CONSOLE (Admin & Supervisor, Batch + Bulk + Selective)
+ * VIEW 4: APPROVAL CONSOLE (Admin & Supervisor, Batch + Bulk + Selective)
  * ========================================================================= */
+
+function renderBulkApprovalBar(selectedCount) {
+  return `
+    <div class="p-3.5 rounded-xl bg-gradient-to-r from-orange-50 via-amber-50/70 to-white border border-orange-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 flex-1">
+        <span id="bulk-selected-count" class="font-mono-code text-xs font-extrabold px-2.5 py-1 rounded-lg bg-[#F97316] text-white shrink-0">
+          ${selectedCount} selected
+        </span>
+        <input
+          type="text"
+          id="bulk-approval-notes"
+          placeholder="Shared note for Bulk Approve / Bulk Reject (optional)…"
+          class="flex-1 min-w-[180px] rounded-xl border border-orange-200 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+        />
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          id="btn-bulk-approve"
+          data-bulk-decision="approve"
+          ${selectedCount === 0 ? 'disabled' : ''}
+          class="btn-rai-primary px-3.5 py-2 rounded-xl text-xs font-bold disabled:opacity-40"
+        >
+          Bulk Approve Selected
+        </button>
+        <button
+          type="button"
+          id="btn-bulk-reject"
+          data-bulk-decision="reject"
+          ${selectedCount === 0 ? 'disabled' : ''}
+          class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-40 transition"
+        >
+          Bulk Reject Selected
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function formatApprovalSummaryText(readyCount, advisorCount, batchCount) {
+  const parts = [`${readyCount} ready to approve`];
+  if (advisorCount > 0) {
+    parts.push(`${advisorCount} awaiting advisor`);
+  }
+  parts.push(`${batchCount} ${batchCount === 1 ? 'batch' : 'batches'}`);
+  return parts.join(' · ');
+}
 
 function renderApprovalsView(container) {
   const pendingLoans = getEnrichedLoans().filter(
-    (l) => l.status === 'Pending Approval' || l.status === 'Pending Advisor'
+    (l) => l.effective_status === 'Pending Approval' || l.effective_status === 'Pending Advisor'
   );
 
   const q = state.approvalsFilters.search.trim().toLowerCase();
@@ -1895,6 +2257,10 @@ function renderApprovalsView(container) {
     batches.get(bid).push(loan);
   });
 
+  const readyCount = filtered.filter((l) => (l.effective_status || l.status) === 'Pending Approval').length;
+  const advisorCount = filtered.filter((l) => (l.effective_status || l.status) === 'Pending Advisor').length;
+  const batchCount = batches.size;
+  const summaryText = formatApprovalSummaryText(readyCount, advisorCount, batchCount);
   const selectedCount = state.approvalsFilters.selectedTxIds.length;
 
   container.innerHTML = `
@@ -1904,7 +2270,7 @@ function renderApprovalsView(container) {
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
-              Stage 2 · Admin &amp; Supervisor Queue
+              Approval · Admin &amp; Supervisor Queue
             </span>
             <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Approval Console</h1>
             <p class="text-xs sm:text-sm text-slate-500">
@@ -1912,7 +2278,7 @@ function renderApprovalsView(container) {
             </p>
           </div>
           <span class="font-mono-code text-xs font-extrabold px-3 py-1.5 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 self-start">
-            ${filtered.length} pending item${filtered.length === 1 ? '' : 's'} · ${batches.size} batch${batches.size === 1 ? '' : 'es'}
+            ${escapeHtml(summaryText)}
           </span>
         </div>
 
@@ -1937,45 +2303,13 @@ function renderApprovalsView(container) {
         </div>
 
         <!-- Bulk Action Bar -->
-        <div class="p-3.5 rounded-xl bg-gradient-to-r from-orange-50 via-amber-50/70 to-white border border-orange-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5">
-            <span id="bulk-selected-count" class="font-mono-code text-xs font-extrabold px-2.5 py-1 rounded-lg bg-[#F97316] text-white">
-              ${selectedCount} selected
-            </span>
-            <input
-              type="text"
-              id="bulk-approval-notes"
-              placeholder="Shared note for Bulk Approve / Bulk Reject (optional)…"
-              class="flex-1 min-w-[200px] rounded-xl border border-orange-200 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#F97316]"
-            />
-          </div>
-          <div class="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              id="btn-bulk-approve"
-              data-bulk-decision="approve"
-              ${selectedCount === 0 ? 'disabled' : ''}
-              class="btn-rai-primary px-3.5 py-2 rounded-xl text-xs font-bold disabled:opacity-40"
-            >
-              Bulk Approve Selected
-            </button>
-            <button
-              type="button"
-              id="btn-bulk-reject"
-              data-bulk-decision="reject"
-              ${selectedCount === 0 ? 'disabled' : ''}
-              class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-40 transition"
-            >
-              Bulk Reject Selected
-            </button>
-          </div>
-        </div>
+        ${renderBulkApprovalBar(selectedCount)}
       </section>
 
       <!-- Grouped Batches -->
       ${
         batches.size === 0
-          ? `<div class="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs text-slate-500">No pending requests in the Stage 2 Approval queue.</div>`
+          ? `<div class="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs text-slate-500">No pending requests in the Approval queue.</div>`
           : `<div class="space-y-4">
               ${Array.from(batches.entries())
                 .map(([batchId, rows]) => renderApprovalBatchCard(batchId, rows))
@@ -1988,19 +2322,28 @@ function renderApprovalsView(container) {
 
 function renderApprovalBatchCard(batchId, rows) {
   const first = rows[0];
-  const allChecked = rows.every((r) => state.approvalsFilters.selectedTxIds.includes(r.tx_id));
+  const admin = isAdmin();
+  const selectableRows = rows.filter((r) => (r.effective_status || r.status) === 'Pending Approval');
+  const batchHasSelectable = selectableRows.length > 0;
+  const allChecked =
+    batchHasSelectable &&
+    selectableRows.every((r) => state.approvalsFilters.selectedTxIds.includes(r.tx_id));
 
   return `
     <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
       <!-- Batch Header -->
       <div class="px-4 sm:px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2.5">
-          <label class="inline-flex items-center gap-2 cursor-pointer">
+          <label
+            class="inline-flex items-center gap-2 ${batchHasSelectable ? 'cursor-pointer' : 'cursor-not-allowed'}"
+            ${!batchHasSelectable ? 'title="Waiting for advisor email confirmation — cannot bulk-select"' : ''}
+          >
             <input
               type="checkbox"
               data-select-batch="${escapeHtml(batchId)}"
               ${allChecked ? 'checked' : ''}
-              class="w-4 h-4 rounded border-slate-300 text-[#F97316] focus:ring-[#F97316]"
+              ${!batchHasSelectable ? 'disabled' : ''}
+              class="w-4 h-4 rounded border-slate-300 text-[#F97316] focus:ring-[#F97316] disabled:opacity-40 disabled:cursor-not-allowed"
             />
             <span class="font-mono-code text-xs font-extrabold text-slate-900">${escapeHtml(batchId)}</span>
           </label>
@@ -2016,16 +2359,28 @@ function renderApprovalBatchCard(batchId, rows) {
       <div class="divide-y divide-slate-100">
         ${rows
           .map((loan) => {
-            const checked = state.approvalsFilters.selectedTxIds.includes(loan.tx_id);
+            const effStatus = loan.effective_status || loan.status;
+            const isPendingAdvisor = effStatus === 'Pending Advisor';
+            const supervisorLocked = isPendingAdvisor && !admin;
+            const checked = !isPendingAdvisor && state.approvalsFilters.selectedTxIds.includes(loan.tx_id);
             const item = loan.item;
-            const poolAvail = item?.is_bulk
+            const availDisplay = item?.is_bulk
               ? 'BULK'
-              : loan.pool_type === 'Reserved'
-                ? `${item?.reserved_available_qty ?? '?'} avail`
-                : `${item?.public_available_qty ?? '?'} avail`;
+              : admin
+                ? loan.pool_type === 'Reserved'
+                  ? `${item?.reserved_available_qty ?? '?'} avail`
+                  : `${item?.public_available_qty ?? '?'} avail`
+                : `${item ? getVisibleStockCounts(item, false).available_qty : '?'}`;
+
+            const inputDisabledAttr = supervisorLocked
+              ? 'disabled title="Waiting for advisor email confirmation"'
+              : '';
+            const inputStateCls = supervisorLocked
+              ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+              : 'bg-white';
 
             return `
-              <div class="p-4 sm:px-5 space-y-3 ${checked ? 'bg-orange-50/40' : ''}" data-approval-row="${escapeHtml(loan.tx_id)}">
+              <div class="p-4 sm:px-5 space-y-3 ${checked ? 'bg-orange-50/40' : isPendingAdvisor ? 'bg-amber-50/20' : ''}" data-approval-row="${escapeHtml(loan.tx_id)}">
                 <div class="flex flex-wrap items-start justify-between gap-2">
                   <div class="flex items-start gap-2.5 min-w-0">
                     <input
@@ -2033,18 +2388,27 @@ function renderApprovalBatchCard(batchId, rows) {
                       data-approval-check="${escapeHtml(loan.tx_id)}"
                       data-batch-id="${escapeHtml(batchId)}"
                       ${checked ? 'checked' : ''}
-                      class="mt-1 w-4 h-4 rounded border-slate-300 text-[#F97316] focus:ring-[#F97316]"
+                      ${isPendingAdvisor ? 'disabled title="Pending Advisor items cannot be bulk-selected"' : ''}
+                      class="mt-1 w-4 h-4 rounded border-slate-300 text-[#F97316] focus:ring-[#F97316] disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                     <div class="min-w-0">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="font-mono-code text-[11px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
-                        ${getStageStatusBadge(loan.status)}
+                        ${getStageStatusBadge(effStatus)}
                         ${getPoolBadge(loan.pool_type)}
                         ${item?.is_bulk ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">BULK</span>` : ''}
-                        <span class="text-[11px] font-mono-code text-slate-500">Stock: <strong>${escapeHtml(poolAvail)}</strong></span>
+                        <span class="text-[11px] font-mono-code text-slate-500">${admin ? 'Stock:' : 'Available:'} <strong>${escapeHtml(availDisplay)}</strong></span>
                       </div>
                       <h3 class="text-sm font-extrabold text-slate-900 mt-1">${escapeHtml(loan.displayName)} <span class="font-mono-code text-xs font-normal text-slate-400">(${escapeHtml(loan.item_id)})</span></h3>
                       ${loan.user_notes ? `<p class="text-xs text-slate-500 italic mt-0.5">User note: "${escapeHtml(loan.user_notes)}"</p>` : ''}
+                      ${
+                        supervisorLocked
+                          ? `<p class="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mt-1.5" title="Waiting for advisor email confirmation">
+                              <i data-lucide="clock" class="w-3.5 h-3.5 text-amber-600 shrink-0"></i>
+                              <span>Waiting for advisor email confirmation</span>
+                            </p>`
+                          : ''
+                      }
                     </div>
                   </div>
                 </div>
@@ -2059,7 +2423,8 @@ function renderApprovalBatchCard(batchId, rows) {
                       max="${Math.max(1, loan.requested_qty)}"
                       value="${escapeHtml(loan.approved_qty ?? loan.requested_qty)}"
                       data-sel-field="approved_qty"
-                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code font-bold focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+                      ${inputDisabledAttr}
+                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code font-bold focus:outline-none focus:ring-2 focus:ring-[#F97316] ${inputStateCls}"
                     />
                   </div>
                   <div class="col-span-1 sm:col-span-3">
@@ -2068,7 +2433,8 @@ function renderApprovalBatchCard(batchId, rows) {
                       type="date"
                       value="${escapeHtml(loan.approved_due_date || loan.requested_due_date || loan.due_date)}"
                       data-sel-field="approved_due_date"
-                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+                      ${inputDisabledAttr}
+                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316] ${inputStateCls}"
                     />
                   </div>
                   <div class="col-span-1 sm:col-span-2">
@@ -2078,36 +2444,84 @@ function renderApprovalBatchCard(batchId, rows) {
                       value="${escapeHtml(loan.assigned_units)}"
                       placeholder="Serial / Tag"
                       data-sel-field="assigned_units"
-                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+                      ${inputDisabledAttr}
+                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316] ${inputStateCls}"
                     />
                   </div>
-                  <div class="col-span-1 sm:col-span-3">
+                  <div class="col-span-1 sm:col-span-2">
                     <label class="block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Approval Notes</label>
                     <input
                       type="text"
                       value="${escapeHtml(loan.approval_notes)}"
                       placeholder="Optional note…"
                       data-sel-field="approval_notes"
-                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+                      ${inputDisabledAttr}
+                      class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#F97316] ${inputStateCls}"
                     />
                   </div>
-                  <div class="col-span-2 sm:col-span-2 flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      data-review-tx="${escapeHtml(loan.tx_id)}"
-                      data-review-decision="approve"
-                      class="btn-rai-primary flex-1 py-1.5 px-2.5 rounded-lg text-xs font-bold"
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      data-review-tx="${escapeHtml(loan.tx_id)}"
-                      data-review-decision="reject"
-                      class="py-1.5 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold"
-                    >
-                      Reject
-                    </button>
+                  <div class="col-span-2 sm:col-span-3 flex items-center gap-1.5">
+                    ${
+                      supervisorLocked
+                        ? `
+                          <button
+                            type="button"
+                            disabled
+                            title="Waiting for advisor email confirmation"
+                            class="flex-1 py-1.5 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-400 text-xs font-bold cursor-not-allowed"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled
+                            title="Waiting for advisor email confirmation"
+                            class="py-1.5 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-400 text-xs font-bold cursor-not-allowed"
+                          >
+                            Reject
+                          </button>
+                        `
+                        : isPendingAdvisor
+                          ? `
+                            <button
+                              type="button"
+                              data-review-tx="${escapeHtml(loan.tx_id)}"
+                              data-review-decision="approve"
+                              data-override-advisor="1"
+                              title="Advisor has not confirmed yet — Admin override"
+                              class="flex-1 py-1.5 px-2.5 rounded-lg border-2 border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-extrabold transition"
+                            >
+                              Override &amp; Approve
+                            </button>
+                            <button
+                              type="button"
+                              data-review-tx="${escapeHtml(loan.tx_id)}"
+                              data-review-decision="reject"
+                              data-override-advisor="1"
+                              title="Reject before advisor confirmation"
+                              class="py-1.5 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold"
+                            >
+                              Reject
+                            </button>
+                          `
+                          : `
+                            <button
+                              type="button"
+                              data-review-tx="${escapeHtml(loan.tx_id)}"
+                              data-review-decision="approve"
+                              class="btn-rai-primary flex-1 py-1.5 px-2.5 rounded-lg text-xs font-bold"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              data-review-tx="${escapeHtml(loan.tx_id)}"
+                              data-review-decision="reject"
+                              class="py-1.5 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold"
+                            >
+                              Reject
+                            </button>
+                          `
+                    }
                   </div>
                 </div>
               </div>
@@ -2120,23 +2534,44 @@ function renderApprovalBatchCard(batchId, rows) {
 }
 
 /* =========================================================================
- * VIEW 5: ADMIN OPERATIONS QUEUES (Stage 3 Handover, Stage 7 Returns & Admin Takes, Stage 8 Inspection, Ledger)
+ * VIEW 5: ADMIN OPERATIONS (Default: All Transactions with 8 Divided Sections + Specific Sub-Tabs)
  * ========================================================================= */
 
-function renderOperationsView(container) {
-  const loans = getEnrichedLoans();
-  const handoverRows = loans.filter((l) => l.status === 'Waiting for Collection');
-  const userReturnedRows = loans.filter((l) => l.status === 'Returned by User');
-  const activeOverdueRows = loans.filter((l) => l.status === 'Active' || l.status === 'Overdue');
-  const inspectionRows = loans.filter((l) => l.status === 'Pending Inspection');
+function getOpsFilteredLoans() {
+  const q = state.operationsFilters.search.trim().toLowerCase();
+  const all = getEnrichedLoans();
+  if (!q) return all;
+  return all.filter((l) => {
+    const hay = `${l.tx_id} ${l.batch_id} ${l.item_id} ${l.displayName} ${l.borrowerDisplayName} ${l.borrower_email} ${l.assigned_units} ${l.return_location} ${l.user_notes}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
 
-  const sub = state.operationsFilters.subtab;
+function renderOperationsView(container) {
+  const allLoans = getEnrichedLoans();
+  const approvalCount = allLoans.filter(
+    (l) => l.effective_status === 'Pending Approval' || l.effective_status === 'Pending Advisor'
+  ).length;
+  const handoverCount = allLoans.filter((l) => l.effective_status === 'Waiting for Collection').length;
+  const returnsCount = allLoans.filter((l) => l.effective_status === 'Returned by User').length;
+  const inspectionCount = allLoans.filter((l) => l.effective_status === 'Pending Inspection').length;
+  const activeCount = allLoans.filter(
+    (l) => l.effective_status === 'Active' || l.effective_status === 'Overdue'
+  ).length;
+  const completedCount = allLoans.filter((l) =>
+    ['Cleared & Restocked', 'Cleared - Resolved', 'Rejected', 'Cancelled'].includes(l.effective_status)
+  ).length;
+
+  const sub = state.operationsFilters.subtab || 'all';
 
   const subtabs = [
-    { id: 'handover', label: 'Stage 3 · Handover', count: handoverRows.length },
-    { id: 'returns', label: 'Stage 7 · Returns & Takes', count: userReturnedRows.length },
-    { id: 'inspection', label: 'Stage 8 · Inspection', count: inspectionRows.length },
-    { id: 'ledger', label: 'All Transactions', count: loans.length },
+    { id: 'all', label: 'All Transactions', count: allLoans.length },
+    { id: 'approval', label: 'Approval', count: approvalCount },
+    { id: 'handover', label: 'Handover', count: handoverCount },
+    { id: 'returns', label: 'Returns', count: returnsCount },
+    { id: 'inspection', label: 'Inspection', count: inspectionCount },
+    { id: 'active', label: 'Active & Overdue', count: activeCount },
+    { id: 'completed', label: 'Completed', count: completedCount },
   ];
 
   container.innerHTML = `
@@ -2145,8 +2580,8 @@ function renderOperationsView(container) {
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">Admin Operations</span>
-            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Handover, Return &amp; Inspection Queues</h1>
-            <p class="text-xs sm:text-sm text-slate-500">Manage physical pickup, confirm user returns or reclaim via Admin Takes, and execute Stage 8 return inspections.</p>
+            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Operations &amp; Transactions Console</h1>
+            <p class="text-xs sm:text-sm text-slate-500">Review approvals, confirm handovers and user returns, reclaim overdue loans, and run physical inspections.</p>
           </div>
           <button type="button" data-export="csv-borrow_logs" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:border-orange-300 text-xs font-bold text-slate-700 self-start">
             <i data-lucide="download" class="w-4 h-4"></i>
@@ -2154,6 +2589,19 @@ function renderOperationsView(container) {
           </button>
         </div>
 
+        <!-- Search across all Operations sections -->
+        <div class="relative">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          <input
+            type="search"
+            id="ops-search-input"
+            value="${escapeHtml(state.operationsFilters.search)}"
+            placeholder="Filter transactions by TX ID, batch ID, item, borrower, unit serial, or location…"
+            class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+          />
+        </div>
+
+        <!-- Operations Sub-Tabs (All Transactions first & default) -->
         <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
           ${subtabs
             .map((t) => {
@@ -2181,279 +2629,582 @@ function renderOperationsView(container) {
     </div>
   `;
 
+  renderOperationsSubtabContent();
+}
+
+function renderOperationsSubtabContent() {
   const body = document.getElementById('ops-subtab-content');
   if (!body) return;
 
-  if (sub === 'handover') {
-    body.innerHTML = renderHandoverQueue(handoverRows);
-  } else if (sub === 'returns') {
-    body.innerHTML = renderReturnsAndAdminTakesQueue(userReturnedRows, activeOverdueRows);
-  } else if (sub === 'inspection') {
-    body.innerHTML = renderInspectionQueue(inspectionRows);
-  } else {
-    body.innerHTML = renderAllTransactionsLedger(loans);
-  }
-}
+  const loans = getOpsFilteredLoans();
+  const sub = state.operationsFilters.subtab || 'all';
 
-function renderHandoverQueue(rows) {
-  if (rows.length === 0) {
-    return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No items currently waiting for physical collection.</div>`;
-  }
-  return `
-    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100 overflow-hidden">
-      ${rows
-        .map(
-          (loan) => `
-          <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20">
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
-                ${getStageStatusBadge(loan.status)}
-                ${getPoolBadge(loan.pool_type)}
-                ${loan.item?.requires_photo_proof ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-orange-100 text-[#EA580C]">Photo Proof Required</span>` : ''}
-              </div>
-              <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} <span class="text-[#EA580C]">× ${escapeHtml(loan.qty)}</span></h3>
-              <p class="text-xs text-slate-600">
-                Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
-                ${loan.assigned_units ? ` · Units: <span class="font-mono-code font-bold">${escapeHtml(loan.assigned_units)}</span>` : ''}
-              </p>
-            </div>
-            <button type="button" data-open-handover="${escapeHtml(loan.tx_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
-              <i data-lucide="package-check" class="w-4 h-4"></i>
-              <span>Confirm Handover</span>
-            </button>
-          </div>
-        `
-        )
-        .join('')}
-    </div>
-  `;
-}
-
-function renderReturnsAndAdminTakesQueue(userReturnedRows, activeOverdueRows) {
-  return `
-    <div class="space-y-5">
-      <!-- Returned by User (Confirm Receipt) -->
-      <div class="bg-white rounded-2xl border-2 border-teal-200 shadow-sm overflow-hidden">
-        <div class="px-5 py-3.5 bg-teal-50/80 border-b border-teal-200 flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-extrabold text-teal-950">Returned by User — Confirm Receipt</h2>
-            <p class="text-[11px] text-teal-800">Verify borrower's return photo &amp; drop-off location to advance to Stage 8 Inspection</p>
-          </div>
-          <span class="font-mono-code text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-teal-200 text-teal-950">${userReturnedRows.length}</span>
-        </div>
-        ${
-          userReturnedRows.length === 0
-            ? `<div class="p-8 text-center text-xs text-slate-500">No user-submitted returns waiting for receipt confirmation.</div>`
-            : `<div class="divide-y divide-slate-100">
-                ${userReturnedRows
-                  .map((loan) => {
-                    const thumb = getDisplayImageUrl(loan.return_photo_url, 400);
-                    return `
-                      <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                        <div class="flex items-start gap-3 min-w-0">
-                          ${
-                            thumb
-                              ? `<button type="button" data-lightbox-src="${escapeHtml(getDisplayImageUrl(loan.return_photo_url, 900))}" data-lightbox-orig="${escapeHtml(sanitizeUrl(loan.return_photo_url))}" data-lightbox-caption="${escapeHtml(`${loan.tx_id} — User Return Photo`)}" class="shrink-0">
-                                  <img src="${escapeHtml(thumb)}" alt="Return photo" class="w-16 h-16 rounded-xl object-cover border border-teal-200" />
-                                </button>`
-                              : ''
-                          }
-                          <div class="space-y-1 min-w-0">
-                            <div class="flex flex-wrap items-center gap-1.5">
-                              <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
-                              ${getStageStatusBadge(loan.status)}
-                              ${getPoolBadge(loan.pool_type)}
-                            </div>
-                            <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
-                            <p class="text-xs text-slate-600">
-                              <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong class="text-teal-800">${escapeHtml(loan.return_location || '—')}</strong>
-                            </p>
-                            ${loan.return_user_note ? `<p class="text-xs text-slate-500 italic">"${escapeHtml(loan.return_user_note)}"</p>` : ''}
-                          </div>
-                        </div>
-                        <button type="button" data-open-confirm-return="${escapeHtml(loan.tx_id)}" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold self-start lg:self-center shrink-0">
-                          Confirm Receipt
-                        </button>
-                      </div>
-                    `;
-                  })
-                  .join('')}
-              </div>`
-        }
-      </div>
-
-      <!-- Active & Overdue Loans (Admin Takes / Direct Reclaim) -->
-      <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div class="px-5 py-3.5 bg-orange-50/70 border-b border-orange-100 flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-extrabold text-slate-900">Active &amp; Overdue Loans — Admin Takes (Direct Reclaim)</h2>
-            <p class="text-[11px] text-slate-600">Reclaim equipment directly on behalf of lab staff (requires reclaim photo &amp; location)</p>
-          </div>
-          <span class="font-mono-code text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">${activeOverdueRows.length}</span>
-        </div>
-        ${
-          activeOverdueRows.length === 0
-            ? `<div class="p-8 text-center text-xs text-slate-500">No Active or Overdue loans currently out.</div>`
-            : `<div class="divide-y divide-slate-100">
-                ${activeOverdueRows
-                  .map(
-                    (loan) => `
-                    <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20">
-                      <div class="space-y-1">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
-                          ${getStageStatusBadge(loan.status)}
-                          ${getPoolBadge(loan.pool_type)}
-                          <span class="text-xs font-bold ${loan.dueState === 'overdue' ? 'text-red-600' : 'text-slate-600'}">${escapeHtml(loan.dueLabel)}</span>
-                        </div>
-                        <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
-                        <p class="text-xs text-slate-600">
-                          Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
-                          ${loan.assigned_units ? ` · Units: <span class="font-mono-code">${escapeHtml(loan.assigned_units)}</span>` : ''}
-                        </p>
-                      </div>
-                      <button type="button" data-open-admin-takes="${escapeHtml(loan.tx_id)}" class="btn-rai-amber inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
-                        <i data-lucide="hand" class="w-3.5 h-3.5"></i>
-                        <span>Admin Takes (Reclaim)</span>
-                      </button>
-                    </div>
-                  `
-                  )
-                  .join('')}
-              </div>`
-        }
-      </div>
-    </div>
-  `;
-}
-
-function renderInspectionQueue(rows) {
-  if (rows.length === 0) {
-    return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No returned loans awaiting Stage 8 physical inspection.</div>`;
-  }
-  return `
-    <div class="bg-white rounded-2xl border border-indigo-200 shadow-sm divide-y divide-slate-100 overflow-hidden">
-      ${rows
-        .map(
-          (loan) => `
-          <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-indigo-50/20">
-            <div class="space-y-1.5">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
-                ${getStageStatusBadge(loan.status)}
-                ${getPoolBadge(loan.pool_type)}
-                ${loan.return_method ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">${escapeHtml(loan.return_method)}</span>` : ''}
-              </div>
-              <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} · Approved Qty: <span class="font-mono-code text-indigo-700">${escapeHtml(loan.qty)}</span></h3>
-              <p class="text-xs text-slate-600">
-                Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong>${escapeHtml(loan.return_location || '—')}</strong>
-              </p>
-              ${renderLoanPhotoButtons(loan)}
-            </div>
-            <button type="button" data-open-inspect="${escapeHtml(loan.tx_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
-              <i data-lucide="clipboard-check" class="w-4 h-4"></i>
-              <span>Inspect Return</span>
-            </button>
-          </div>
-        `
-        )
-        .join('')}
-    </div>
-  `;
-}
-
-function renderAllTransactionsLedger(loans) {
-  const q = state.operationsFilters.search.trim().toLowerCase();
-  const st = state.operationsFilters.status;
-  const filtered = loans
-    .filter((l) => {
-      if (st !== 'all' && l.status !== st) return false;
-      if (q) {
-        const hay = `${l.tx_id} ${l.batch_id} ${l.item_id} ${l.displayName} ${l.borrowerDisplayName} ${l.borrower_email}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    })
+  const pendingApprovalRows = loans.filter((l) => l.effective_status === 'Pending Approval');
+  const pendingAdvisorRows = loans.filter((l) => l.effective_status === 'Pending Advisor');
+  const handoverRows = loans.filter((l) => l.effective_status === 'Waiting for Collection');
+  const userReturnedRows = loans.filter((l) => l.effective_status === 'Returned by User');
+  const inspectionRows = loans.filter((l) => l.effective_status === 'Pending Inspection');
+  const activeOverdueRows = loans
+    .filter((l) => l.effective_status === 'Active' || l.effective_status === 'Overdue')
+    .sort((a, b) => (a.effective_status === 'Overdue' ? -1 : 1) - (b.effective_status === 'Overdue' ? -1 : 1));
+  const correctiveRows = loans.filter((l) => l.effective_status === 'Pending Corrective Action');
+  const completedRows = loans
+    .filter((l) =>
+      ['Cleared & Restocked', 'Cleared - Resolved', 'Rejected', 'Cancelled'].includes(l.effective_status)
+    )
     .sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
 
+  if (sub === 'approval') {
+    body.innerHTML = renderOpsApprovalSection([...pendingApprovalRows, ...pendingAdvisorRows], {
+      showEmpty: true,
+      showSummary: true,
+    });
+  } else if (sub === 'handover') {
+    body.innerHTML = renderHandoverQueue(handoverRows);
+  } else if (sub === 'returns') {
+    body.innerHTML = renderUserReturnedQueue(userReturnedRows);
+  } else if (sub === 'inspection') {
+    body.innerHTML = renderInspectionQueue(inspectionRows);
+  } else if (sub === 'active') {
+    body.innerHTML = renderActiveOverdueQueue(activeOverdueRows);
+  } else if (sub === 'completed') {
+    body.innerHTML = renderCompletedTransactionsList(completedRows);
+  } else {
+    // DEFAULT: All Transactions — 8 clearly divided sections ordered by urgency
+    body.innerHTML = renderOpsAllTransactionsSections({
+      pendingApprovalRows,
+      pendingAdvisorRows,
+      handoverRows,
+      userReturnedRows,
+      inspectionRows,
+      activeOverdueRows,
+      correctiveRows,
+      completedRows,
+    });
+  }
+  refreshIcons();
+}
+
+function renderOpsSectionShell({ title, subtitle, count, badgeCls, borderCls, headerBg, contentHtml }) {
   return `
-    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-      <div class="p-4 border-b border-slate-100 flex flex-col sm:flex-row gap-2.5">
-        <input type="search" id="ops-ledger-search" value="${escapeHtml(state.operationsFilters.search)}" placeholder="Search all borrow logs…" class="flex-1 rounded-xl border border-slate-200 px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#F97316]" />
-        <select id="ops-ledger-status" class="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700">
-          <option value="all" ${st === 'all' ? 'selected' : ''}>All Statuses (${loans.length})</option>
-          ${[...TEN_STAGE_STATUSES, 'Rejected', 'Cancelled']
-            .map((s) => `<option value="${escapeHtml(s)}" ${st === s ? 'selected' : ''}>${escapeHtml(s)}</option>`)
-            .join('')}
-        </select>
+    <section class="bg-white rounded-2xl border ${borderCls} shadow-sm overflow-hidden">
+      <div class="px-5 py-3.5 ${headerBg} border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-extrabold text-slate-900">${escapeHtml(title)}</h2>
+          ${subtitle ? `<p class="text-[11px] text-slate-600 mt-0.5">${escapeHtml(subtitle)}</p>` : ''}
+        </div>
+        <span class="font-mono-code text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${badgeCls}">
+          ${count}
+        </span>
       </div>
-      <div class="divide-y divide-slate-100">
-        ${
-          filtered.length === 0
-            ? `<div class="p-8 text-center text-xs text-slate-500">No matching transactions.</div>`
-            : filtered
-                .slice(0, 100)
-                .map(
-                  (l) => `
-                  <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div class="space-y-1 min-w-0">
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="font-mono-code font-extrabold text-slate-900">${escapeHtml(l.tx_id)}</span>
-                        ${getStageStatusBadge(l.status)}
-                        ${getPoolBadge(l.pool_type)}
-                      </div>
-                      <p class="font-bold text-slate-900">${escapeHtml(l.displayName)} × ${escapeHtml(l.qty)} — <span class="font-normal text-slate-600">${escapeHtml(l.borrowerDisplayName)}</span></p>
-                      <p class="text-[11px] text-slate-500">Due: ${escapeHtml(formatDateShort(l.due_date))} · Logged: ${escapeHtml(formatDateTime(l.created_at))}</p>
-                    </div>
-                    ${renderLoanPhotoButtons(l)}
-                  </div>
-                `
-                )
-                .join('')
-        }
+      ${contentHtml}
+    </section>
+  `;
+}
+
+function renderOpsApprovalSection(rows, { showEmpty = false, showSummary = false } = {}) {
+  if (rows.length === 0) {
+    return showEmpty
+      ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No requests awaiting approval.</div>`
+      : `<div class="p-6 text-center text-xs text-slate-400">No pending items in this section.</div>`;
+  }
+
+  const batches = new Map();
+  rows.forEach((loan) => {
+    const bid = loan.batch_id || loan.tx_id;
+    if (!batches.has(bid)) batches.set(bid, []);
+    batches.get(bid).push(loan);
+  });
+
+  const readyCount = rows.filter((l) => (l.effective_status || l.status) === 'Pending Approval').length;
+  const advisorCount = rows.filter((l) => (l.effective_status || l.status) === 'Pending Advisor').length;
+  const summaryText = formatApprovalSummaryText(readyCount, advisorCount, batches.size);
+
+  return `
+    <div class="p-4 space-y-4 bg-slate-50/50 ${showSummary ? 'rounded-2xl border border-slate-200 bg-white' : ''}">
+      ${
+        showSummary
+          ? `
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-extrabold text-slate-700">Approval Queue</span>
+              <span class="font-mono-code text-xs font-extrabold px-3 py-1 rounded-xl bg-amber-50 text-amber-900 border border-amber-200">
+                ${escapeHtml(summaryText)}
+              </span>
+            </div>
+          `
+          : ''
+      }
+      ${renderBulkApprovalBar(state.approvalsFilters.selectedTxIds.length)}
+      <div class="space-y-3">
+        ${Array.from(batches.entries())
+          .map(([batchId, batchRows]) => renderApprovalBatchCard(batchId, batchRows))
+          .join('')}
       </div>
     </div>
   `;
+}
+
+function renderOpsAllTransactionsSections({
+  pendingApprovalRows,
+  pendingAdvisorRows,
+  handoverRows,
+  userReturnedRows,
+  inspectionRows,
+  activeOverdueRows,
+  correctiveRows,
+  completedRows,
+}) {
+  const expanded = Boolean(state.operationsFilters.completedExpanded);
+
+  return `
+    <div class="space-y-5">
+      <!-- 1. Pending Approval (Selective & Bulk Controls) -->
+      ${renderOpsSectionShell({
+        title: '1. Pending Approval',
+        subtitle: 'Ready for review — adjust approved quantity, due date, assigned units, or approve/reject in bulk',
+        count: pendingApprovalRows.length,
+        badgeCls: pendingApprovalRows.length > 0 ? 'bg-amber-100 text-amber-950 border-amber-300' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: pendingApprovalRows.length > 0 ? 'border-amber-300' : 'border-slate-200',
+        headerBg: 'bg-amber-50/80',
+        contentHtml: renderOpsApprovalSection(pendingApprovalRows),
+      })}
+
+      <!-- 2. Pending Advisor Confirmation -->
+      ${renderOpsSectionShell({
+        title: '2. Pending Advisor Confirmation',
+        subtitle: 'Waiting for project advisor email confirmation (Admins may Override & Approve or Reject with confirmation)',
+        count: pendingAdvisorRows.length,
+        badgeCls: pendingAdvisorRows.length > 0 ? 'bg-yellow-100 text-amber-900 border-yellow-300' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: 'border-slate-200',
+        headerBg: 'bg-yellow-50/60',
+        contentHtml:
+          pendingAdvisorRows.length === 0
+            ? `<div class="p-6 text-center text-xs text-slate-400">No requests waiting on advisor confirmation.</div>`
+            : `<div class="p-4 space-y-3 bg-slate-50/40">
+                ${Array.from(
+                  pendingAdvisorRows.reduce((map, l) => {
+                    const bid = l.batch_id || l.tx_id;
+                    if (!map.has(bid)) map.set(bid, []);
+                    map.get(bid).push(l);
+                    return map;
+                  }, new Map()).entries()
+                )
+                  .map(([bid, r]) => renderApprovalBatchCard(bid, r))
+                  .join('')}
+              </div>`,
+      })}
+
+      <!-- 3. Waiting for Collection / Handover -->
+      ${renderOpsSectionShell({
+        title: '3. Waiting for Collection / Handover',
+        subtitle: 'Approved and allocated — confirm physical pickup when borrower collects equipment',
+        count: handoverRows.length,
+        badgeCls: handoverRows.length > 0 ? 'bg-sky-100 text-sky-900 border-sky-200' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: handoverRows.length > 0 ? 'border-sky-200' : 'border-slate-200',
+        headerBg: 'bg-sky-50/70',
+        contentHtml: renderHandoverQueue(handoverRows, { embedded: true }),
+      })}
+
+      <!-- 4. Returned by User -->
+      ${renderOpsSectionShell({
+        title: '4. Returned by User',
+        subtitle: 'Verify user-submitted return photos and drop-off locations to confirm receipt',
+        count: userReturnedRows.length,
+        badgeCls: userReturnedRows.length > 0 ? 'bg-teal-100 text-teal-900 border-teal-200' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: userReturnedRows.length > 0 ? 'border-teal-200' : 'border-slate-200',
+        headerBg: 'bg-teal-50/70',
+        contentHtml: renderUserReturnedQueue(userReturnedRows, { embedded: true }),
+      })}
+
+      <!-- 5. Pending Inspection -->
+      ${renderOpsSectionShell({
+        title: '5. Pending Inspection',
+        subtitle: 'Split returned quantity into Good, Damaged, and Lost units',
+        count: inspectionRows.length,
+        badgeCls: inspectionRows.length > 0 ? 'bg-indigo-100 text-indigo-900 border-indigo-200' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: inspectionRows.length > 0 ? 'border-indigo-200' : 'border-slate-200',
+        headerBg: 'bg-indigo-50/70',
+        contentHtml: renderInspectionQueue(inspectionRows, { embedded: true }),
+      })}
+
+      <!-- 6. Active & Overdue Loans -->
+      ${renderOpsSectionShell({
+        title: '6. Active & Overdue Loans',
+        subtitle: 'Equipment currently checked out — use Admin Takes to reclaim directly with photo + location',
+        count: activeOverdueRows.length,
+        badgeCls: activeOverdueRows.some((l) => l.effective_status === 'Overdue')
+          ? 'bg-red-100 text-red-800 border-red-200'
+          : 'bg-orange-100 text-[#EA580C] border-orange-200',
+        borderCls: 'border-slate-200',
+        headerBg: 'bg-orange-50/60',
+        contentHtml: renderActiveOverdueQueue(activeOverdueRows, { embedded: true }),
+      })}
+
+      <!-- 7. Pending Corrective Action -->
+      ${renderOpsSectionShell({
+        title: '7. Pending Corrective Action',
+        subtitle: 'Damaged or lost items linked to open Broken Inventory cases',
+        count: correctiveRows.length,
+        badgeCls: correctiveRows.length > 0 ? 'bg-violet-100 text-violet-900 border-violet-200' : 'bg-slate-100 text-slate-500 border-slate-200',
+        borderCls: correctiveRows.length > 0 ? 'border-violet-200' : 'border-slate-200',
+        headerBg: 'bg-violet-50/60',
+        contentHtml: renderPendingCorrectiveLoansList(correctiveRows),
+      })}
+
+      <!-- 8. Completed / Closed (Collapsed by default) -->
+      <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <button
+          type="button"
+          data-toggle-ops-completed="1"
+          class="w-full px-5 py-3.5 bg-slate-50 hover:bg-slate-100/80 transition flex items-center justify-between gap-2 text-left"
+        >
+          <div class="flex items-center gap-2.5">
+            <i data-lucide="${expanded ? 'chevron-down' : 'chevron-right'}" class="w-4 h-4 text-slate-500"></i>
+            <div>
+              <h2 class="text-sm font-extrabold text-slate-800">8. Completed / Closed</h2>
+              <p class="text-[11px] text-slate-500">Cleared &amp; Restocked, Cleared - Resolved, Rejected, and Cancelled transactions (click to ${expanded ? 'collapse' : 'expand'})</p>
+            </div>
+          </div>
+          <span class="font-mono-code text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700">
+            ${completedRows.length}
+          </span>
+        </button>
+        ${expanded ? renderCompletedTransactionsList(completedRows, { embedded: true }) : ''}
+      </section>
+    </div>
+  `;
+}
+
+function renderHandoverQueue(rows, { embedded = false } = {}) {
+  if (rows.length === 0) {
+    return embedded
+      ? `<div class="p-6 text-center text-xs text-slate-400">No items currently waiting for physical collection.</div>`
+      : `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No items currently waiting for physical collection.</div>`;
+  }
+  const inner = rows
+    .map(
+      (loan) => `
+      <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
+            ${getStageStatusBadge(loan.effective_status)}
+            ${getPoolBadge(loan.pool_type)}
+            ${loan.item?.requires_photo_proof ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-orange-100 text-[#EA580C]">Photo Proof Required</span>` : ''}
+          </div>
+          <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} <span class="text-[#EA580C]">× ${escapeHtml(loan.qty)}</span></h3>
+          <p class="text-xs text-slate-600">
+            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
+            ${loan.assigned_units ? ` · Units: <span class="font-mono-code font-bold">${escapeHtml(loan.assigned_units)}</span>` : ''}
+          </p>
+        </div>
+        <button type="button" data-open-handover="${escapeHtml(loan.tx_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
+          <i data-lucide="package-check" class="w-4 h-4"></i>
+          <span>Confirm Handover</span>
+        </button>
+      </div>
+    `
+    )
+    .join('');
+
+  return embedded
+    ? `<div class="divide-y divide-slate-100">${inner}</div>`
+    : `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100 overflow-hidden">${inner}</div>`;
+}
+
+function renderUserReturnedQueue(rows, { embedded = false } = {}) {
+  if (rows.length === 0) {
+    return embedded
+      ? `<div class="p-6 text-center text-xs text-slate-400">No user-submitted returns waiting for receipt confirmation.</div>`
+      : `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No user-submitted returns waiting for receipt confirmation.</div>`;
+  }
+
+  const inner = rows
+    .map((loan) => {
+      const thumb = getDisplayImageUrl(loan.return_photo_url, 400);
+      return `
+        <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-teal-50/20">
+          <div class="flex items-start gap-3 min-w-0">
+            ${
+              thumb
+                ? `<button type="button" data-lightbox-src="${escapeHtml(getDisplayImageUrl(loan.return_photo_url, 900))}" data-lightbox-orig="${escapeHtml(sanitizeUrl(loan.return_photo_url))}" data-lightbox-caption="${escapeHtml(`${loan.tx_id} — User Return Photo`)}" class="shrink-0">
+                    <img src="${escapeHtml(thumb)}" alt="Return photo" class="w-16 h-16 rounded-xl object-cover border border-teal-200" />
+                  </button>`
+                : ''
+            }
+            <div class="space-y-1 min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
+                ${getStageStatusBadge(loan.effective_status)}
+                ${getPoolBadge(loan.pool_type)}
+              </div>
+              <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
+              <p class="text-xs text-slate-600">
+                <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong class="text-teal-800">${escapeHtml(loan.return_location || '—')}</strong>
+              </p>
+              ${loan.return_user_note ? `<p class="text-xs text-slate-500 italic">"${escapeHtml(loan.return_user_note)}"</p>` : ''}
+            </div>
+          </div>
+          <button type="button" data-open-confirm-return="${escapeHtml(loan.tx_id)}" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold self-start lg:self-center shrink-0">
+            Confirm Receipt
+          </button>
+        </div>
+      `;
+    })
+    .join('');
+
+  return embedded
+    ? `<div class="divide-y divide-slate-100">${inner}</div>`
+    : `<div class="bg-white rounded-2xl border-2 border-teal-200 shadow-sm divide-y divide-slate-100 overflow-hidden">${inner}</div>`;
+}
+
+function renderActiveOverdueQueue(rows, { embedded = false } = {}) {
+  const activeFilter = embedded ? 'all' : state.operationsFilters.activeFilter || 'all';
+  const activeOnlyCount = rows.filter((l) => l.effective_status === 'Active').length;
+  const overdueOnlyCount = rows.filter((l) => l.effective_status === 'Overdue').length;
+  const visibleRows =
+    activeFilter === 'all' ? rows : rows.filter((l) => l.effective_status === activeFilter);
+
+  const filterBar = embedded
+    ? ''
+    : `
+      <div class="px-4 sm:px-5 py-3 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center gap-1.5">
+        ${[
+          { id: 'all', label: 'All Active & Overdue', count: rows.length },
+          { id: 'Active', label: 'Active (On Time)', count: activeOnlyCount },
+          { id: 'Overdue', label: 'Overdue Only', count: overdueOnlyCount },
+        ]
+          .map(
+            (f) => `
+              <button
+                type="button"
+                data-ops-active-filter="${f.id}"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                  activeFilter === f.id
+                    ? f.id === 'Overdue'
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-orange-300'
+                }"
+              >
+                <span>${f.label}</span>
+                <span class="font-mono-code text-[10px] px-1.5 py-0.5 rounded-full ${activeFilter === f.id ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-600'}">${f.count}</span>
+              </button>
+            `
+          )
+          .join('')}
+      </div>
+    `;
+
+  if (visibleRows.length === 0) {
+    const emptyText =
+      activeFilter === 'Active'
+        ? 'No on-time Active loans currently out.'
+        : activeFilter === 'Overdue'
+          ? 'No Overdue loans currently out.'
+          : 'No Active or Overdue loans currently out.';
+    return embedded
+      ? `<div class="p-6 text-center text-xs text-slate-400">${emptyText}</div>`
+      : `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">${filterBar}<div class="p-10 text-center text-xs text-slate-500">${emptyText}</div></div>`;
+  }
+
+  const inner = visibleRows
+    .map(
+      (loan) => `
+      <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
+            ${getStageStatusBadge(loan.effective_status)}
+            ${getPoolBadge(loan.pool_type)}
+            <span class="text-xs font-bold ${loan.dueState === 'overdue' ? 'text-red-600' : 'text-slate-600'}">${escapeHtml(loan.dueLabel)}</span>
+          </div>
+          <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
+          <p class="text-xs text-slate-600">
+            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
+            ${loan.assigned_units ? ` · Units: <span class="font-mono-code">${escapeHtml(loan.assigned_units)}</span>` : ''}
+          </p>
+        </div>
+        <button type="button" data-open-admin-takes="${escapeHtml(loan.tx_id)}" class="btn-rai-amber inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
+          <i data-lucide="hand" class="w-3.5 h-3.5"></i>
+          <span>Admin Takes (Reclaim)</span>
+        </button>
+      </div>
+    `
+    )
+    .join('');
+
+  return embedded
+    ? `<div class="divide-y divide-slate-100">${inner}</div>`
+    : `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">${filterBar}<div class="divide-y divide-slate-100">${inner}</div></div>`;
+}
+
+function renderInspectionQueue(rows, { embedded = false } = {}) {
+  if (rows.length === 0) {
+    return embedded
+      ? `<div class="p-6 text-center text-xs text-slate-400">No returned loans awaiting physical inspection.</div>`
+      : `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No returned loans awaiting physical inspection.</div>`;
+  }
+
+  const inner = rows
+    .map(
+      (loan) => `
+      <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-indigo-50/20">
+        <div class="space-y-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
+            ${getStageStatusBadge(loan.effective_status)}
+            ${getPoolBadge(loan.pool_type)}
+            ${loan.return_method ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">${escapeHtml(loan.return_method)}</span>` : ''}
+          </div>
+          <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} · Approved Qty: <span class="font-mono-code text-indigo-700">${escapeHtml(loan.qty)}</span></h3>
+          <p class="text-xs text-slate-600">
+            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong>${escapeHtml(loan.return_location || '—')}</strong>
+          </p>
+          ${renderLoanPhotoButtons(loan)}
+        </div>
+        <button type="button" data-open-inspect="${escapeHtml(loan.tx_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
+          <i data-lucide="clipboard-check" class="w-4 h-4"></i>
+          <span>Inspect Return</span>
+        </button>
+      </div>
+    `
+    )
+    .join('');
+
+  return embedded
+    ? `<div class="divide-y divide-slate-100">${inner}</div>`
+    : `<div class="bg-white rounded-2xl border border-indigo-200 shadow-sm divide-y divide-slate-100 overflow-hidden">${inner}</div>`;
+}
+
+function renderPendingCorrectiveLoansList(rows) {
+  if (rows.length === 0) {
+    return `<div class="p-6 text-center text-xs text-slate-400">No loans currently pending corrective action.</div>`;
+  }
+  const openBroken = getEnrichedBrokenInventory().filter((b) => !b.is_resolved);
+
+  return `
+    <div class="divide-y divide-slate-100">
+      ${rows
+        .map((loan) => {
+          const linkedBroken = openBroken.find(
+            (b) => b.tx_id && b.tx_id.toLowerCase() === loan.tx_id.toLowerCase()
+          );
+          return `
+            <div class="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-violet-50/20">
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(loan.tx_id)}</span>
+                  ${getStageStatusBadge(loan.effective_status)}
+                  ${linkedBroken ? `<span class="font-mono-code text-[10px] font-bold px-2 py-0.5 rounded bg-violet-100 text-violet-900 border border-violet-200">${escapeHtml(linkedBroken.broken_id)} · ${escapeHtml(linkedBroken.issue_type)}</span>` : ''}
+                </div>
+                <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
+                <p class="text-xs text-slate-600">Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong>${loan.inspection_notes ? ` · ${escapeHtml(loan.inspection_notes)}` : ''}</p>
+                ${linkedBroken?.borrower_action ? `<p class="text-xs text-sky-800"><strong>Borrower Reply:</strong> ${escapeHtml(linkedBroken.borrower_action)}${linkedBroken.borrower_note ? ` — "${escapeHtml(linkedBroken.borrower_note)}"` : ''}</p>` : ''}
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                ${
+                  linkedBroken
+                    ? `<button type="button" data-open-resolve-corrective="${escapeHtml(linkedBroken.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold">
+                        <i data-lucide="gavel" class="w-3.5 h-3.5"></i>
+                        <span>Resolve</span>
+                      </button>`
+                    : ''
+                }
+                <button type="button" data-goto-broken="open" class="px-3 py-2 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-xs font-bold text-violet-900">
+                  Open Broken Tab
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function renderCompletedTransactionsList(rows, { embedded = false } = {}) {
+  if (rows.length === 0) {
+    return embedded
+      ? `<div class="p-6 text-center text-xs text-slate-400 border-t border-slate-100">No completed or closed transactions.</div>`
+      : `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">No completed or closed transactions.</div>`;
+  }
+
+  const inner = rows
+    .slice(0, 120)
+    .map(
+      (l) => `
+      <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50/70">
+        <div class="space-y-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono-code font-extrabold text-slate-900">${escapeHtml(l.tx_id)}</span>
+            ${getStageStatusBadge(l.effective_status)}
+            ${getPoolBadge(l.pool_type)}
+          </div>
+          <p class="font-bold text-slate-900">${escapeHtml(l.displayName)} × ${escapeHtml(l.qty)} — <span class="font-normal text-slate-600">${escapeHtml(l.borrowerDisplayName)}</span></p>
+          <p class="text-[11px] text-slate-500">Due: ${escapeHtml(formatDateShort(l.due_date))} · Logged: ${escapeHtml(formatDateTime(l.created_at))}</p>
+        </div>
+        ${renderLoanPhotoButtons(l)}
+      </div>
+    `
+    )
+    .join('');
+
+  return embedded
+    ? `<div class="divide-y divide-slate-100 border-t border-slate-200">${inner}</div>`
+    : `<div class="bg-white rounded-2xl border border-slate-200 shadow-sm divide-y divide-slate-100 overflow-hidden">${inner}</div>`;
 }
 
 /* =========================================================================
- * VIEW 6: BROKEN INVENTORY & CORRECTIVE SESSIONS (Admin full; Supervisor read-only)
+ * VIEW 6: BROKEN INVENTORY / MY DISPUTES & CORRECTIVE SESSIONS
+ *  - Admin: Department-wide cases + Resolve button on Needs Resolution + borrower notes
+ *  - Student / Lecturer / Supervisor: Role-scoped own disputes (matching kpis.broken_open) + Respond / Add Note
  * ========================================================================= */
 
 function renderBrokenView(container) {
   const admin = isAdmin();
-  const rows = getEnrichedBrokenInventory();
+  const me = getEffectiveUser();
+
+  // Backend already scopes broken_inventory per role (all for Admin; own rows for Student/Lecturer/Supervisor)
+  const allScopedRows = getEnrichedBrokenInventory();
+  const needsResolutionCount = allScopedRows.filter((b) => !b.is_resolved).length;
+  const resolvedCount = allScopedRows.filter((b) => b.is_resolved).length;
+
   const { search, status, issueType } = state.brokenFilters;
   const q = search.trim().toLowerCase();
 
-  const filtered = rows
+  const filtered = allScopedRows
     .filter((b) => {
-      if (status === 'open' && b.resolved) return false;
-      if (status === 'resolved' && !b.resolved) return false;
+      if (status === 'open' && b.is_resolved) return false;
+      if (status === 'resolved' && !b.is_resolved) return false;
       if (issueType !== 'all' && b.issue_type !== issueType) return false;
       if (q) {
-        const hay = `${b.broken_id} ${b.tx_id} ${b.item_id} ${b.displayName} ${b.borrowerDisplayName} ${b.inspection_notes} ${b.resolution_notes}`.toLowerCase();
+        const hay = `${b.broken_id} ${b.tx_id} ${b.item_id} ${b.displayName} ${b.borrowerDisplayName} ${b.inspection_notes} ${b.borrower_action} ${b.borrower_note} ${b.resolution_notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     })
-    .sort((a, b) => (a.resolved !== b.resolved ? (a.resolved ? 1 : -1) : String(b.broken_id).localeCompare(String(a.broken_id))));
+    .sort((a, b) => (a.is_resolved !== b.is_resolved ? (a.is_resolved ? 1 : -1) : String(b.broken_id).localeCompare(String(a.broken_id))));
 
   container.innerHTML = `
     <div class="space-y-5">
       <section class="bg-white rounded-2xl border border-orange-100/90 p-4 sm:p-5 shadow-sm space-y-3.5">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-900">
-                Stage 9 &amp; 10 · Corrective Sessions
+                Corrective Sessions
               </span>
-              ${!admin ? `<span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">Read-Only (Supervisor)</span>` : ''}
             </div>
-            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Broken Inventory &amp; Corrective Action</h1>
+            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">
+              ${admin ? 'Broken Inventory &amp; Corrective Cases' : 'My Disputes / Corrective Cases'}
+            </h1>
             <p class="text-xs sm:text-sm text-slate-500">
-              ${admin ? 'Resolve damaged or lost equipment enforcing Sheet11 Restock vs. Write-Off rules.' : 'Read-only visibility into damaged/lost equipment cases and Admin corrective resolutions.'}
+              ${
+                admin
+                  ? 'Review borrower responses and resolve damaged or lost equipment using Restock or Write-Off outcomes.'
+                  : 'View your open and resolved equipment cases. Respond or add a clarifying note on open cases for lab Admin review.'
+              }
             </p>
           </div>
           ${
@@ -2471,17 +3222,20 @@ function renderBrokenView(container) {
             <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
             <input type="search" id="broken-search-input" value="${escapeHtml(search)}" placeholder="Search Broken ID, TX ID, item, borrower, or notes…" class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]" />
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
             ${[
-              { id: 'open', label: 'Open' },
-              { id: 'resolved', label: 'Resolved' },
-              { id: 'all', label: 'All' },
+              { id: 'open', label: 'Needs Resolution', count: needsResolutionCount },
+              { id: 'resolved', label: 'Resolved', count: resolvedCount },
+              { id: 'all', label: 'All', count: allScopedRows.length },
             ]
               .map(
                 (t) => `
-                <button type="button" data-broken-status="${t.id}" class="px-3 py-2 rounded-xl text-xs font-bold border transition ${
+                <button type="button" data-broken-status="${t.id}" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition ${
                   status === t.id ? 'bg-[#F97316] text-white border-[#F97316]' : 'bg-white text-slate-600 border-slate-200 hover:border-orange-300'
-                }">${t.label}</button>
+                }">
+                  <span>${t.label}</span>
+                  <span class="font-mono-code text-[10px] px-1.5 py-0.5 rounded-full ${status === t.id ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-600'}">${t.count}</span>
+                </button>
               `
               )
               .join('')}
@@ -2496,22 +3250,31 @@ function renderBrokenView(container) {
 
       ${
         filtered.length === 0
-          ? `<div class="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs text-slate-500">No broken/lost inventory records match your current filter.</div>`
+          ? `<div class="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs text-slate-500">
+              ${status === 'open' ? 'No cases currently needing resolution.' : status === 'resolved' ? 'No resolved cases found.' : 'No corrective cases match your filter.'}
+            </div>`
           : `<div class="space-y-3">
-              ${filtered.map((b) => renderBrokenCard(b, admin)).join('')}
+              ${filtered.map((b) => renderBrokenCard(b, { admin, myEmail: me?.email?.toLowerCase() || '' })).join('')}
             </div>`
       }
     </div>
   `;
 }
 
-function renderBrokenCard(b, admin) {
+function renderBrokenCard(b, { admin, myEmail }) {
   const isLost = String(b.issue_type || '').toLowerCase() === 'lost';
+  const isResolved = Boolean(b.is_resolved);
   const photoSafe = sanitizeUrl(b.damage_photo_url || b.evidence_url);
   const thumb = getDisplayImageUrl(photoSafe, 500);
+  const borrowerPhotoSafe = sanitizeUrl(b.borrower_evidence_url || '');
+  const isOwnCase =
+    b.is_mine === true ||
+    (Boolean(myEmail) && (!b.borrower_email || b.borrower_email.toLowerCase() === myEmail));
+  const canBorrowerRespond = !isResolved && !admin && isOwnCase;
+  const hasBorrowerResponse = Boolean(b.borrower_action || b.borrower_note);
 
   return `
-    <article class="bg-white rounded-2xl border ${b.resolved ? 'border-slate-200' : 'border-orange-200'} p-4 sm:p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+    <article class="bg-white rounded-2xl border ${isResolved ? 'border-slate-200' : 'border-orange-200'} p-4 sm:p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
       <div class="flex items-start gap-3.5 min-w-0 flex-1">
         ${
           thumb
@@ -2523,34 +3286,66 @@ function renderBrokenCard(b, admin) {
               </div>`
         }
 
-        <div class="space-y-1.5 min-w-0 flex-1">
+        <div class="space-y-2 min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="font-mono-code text-xs font-extrabold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(b.broken_id)}</span>
             <span class="text-[11px] font-extrabold px-2 py-0.5 rounded-full border ${
               isLost ? 'bg-red-100 text-red-800 border-red-200' : 'bg-amber-100 text-amber-900 border-amber-300'
             }">${escapeHtml(b.issue_type)}</span>
             <span class="text-[11px] font-bold px-2 py-0.5 rounded-full border ${
-              b.resolved ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-violet-100 text-violet-900 border-violet-200'
-            }">${escapeHtml(b.status)}</span>
+              isResolved ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-violet-100 text-violet-900 border-violet-200'
+            }">${escapeHtml(isResolved ? b.status || 'Resolved' : b.status || 'Needs Resolution')}</span>
             ${getPoolBadge(b.pool_type)}
           </div>
 
           <h3 class="text-sm sm:text-base font-extrabold text-slate-900">
             ${escapeHtml(b.displayName)}
             <span class="font-mono-code text-xs font-normal text-slate-500">(${escapeHtml(b.item_id)})</span>
-            <span class="text-xs font-extrabold text-[#EA580C] ml-1">Qty: ${escapeHtml(b.resolved ? b.qty : b.remaining_qty)}</span>
+            <span class="text-xs font-extrabold text-[#EA580C] ml-1">Qty: ${escapeHtml(isResolved ? b.qty : b.remaining_qty)}</span>
           </h3>
 
           <p class="text-xs text-slate-600">
             TX <span class="font-mono-code font-semibold">${escapeHtml(b.tx_id || '—')}</span> · Borrower: <strong>${escapeHtml(b.borrowerDisplayName)}</strong> · Reported ${escapeHtml(formatDateTime(b.reported_at))}
           </p>
 
-          ${b.inspection_notes ? `<p class="text-xs text-slate-600 bg-slate-50 border border-slate-100 rounded-lg px-3 py-1.5">${escapeHtml(b.inspection_notes)}</p>` : ''}
+          ${b.inspection_notes ? `<p class="text-xs text-slate-600 bg-slate-50 border border-slate-100 rounded-lg px-3 py-1.5"><strong>Lab Inspection:</strong> ${escapeHtml(b.inspection_notes)}</p>` : ''}
+
+          <!-- Borrower Response Callout (Visible to Admin, Supervisor, and Borrower) -->
+          ${
+            hasBorrowerResponse
+              ? `
+                <div class="text-xs bg-sky-50/80 border border-sky-200 rounded-xl px-3.5 py-2.5 text-sky-950 space-y-1">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-extrabold text-sky-900 inline-flex items-center gap-1.5">
+                      <i data-lucide="message-square-quote" class="w-3.5 h-3.5"></i>
+                      Borrower Response
+                    </span>
+                    ${b.borrower_updated_at ? `<span class="text-[10px] font-mono-code text-sky-700">Updated ${escapeHtml(formatDateTime(b.borrower_updated_at))}</span>` : ''}
+                  </div>
+                  ${b.borrower_action ? `<p><strong>Proposed Action:</strong> <span class="px-1.5 py-0.5 rounded bg-white border border-sky-200 font-bold text-sky-900">${escapeHtml(b.borrower_action)}</span></p>` : ''}
+                  ${b.borrower_note ? `<p class="text-sky-900 leading-relaxed">"${escapeHtml(b.borrower_note)}"</p>` : ''}
+                  ${
+                    borrowerPhotoSafe
+                      ? `<button type="button" data-lightbox-src="${escapeHtml(getDisplayImageUrl(borrowerPhotoSafe, 900))}" data-lightbox-orig="${escapeHtml(borrowerPhotoSafe)}" data-lightbox-caption="${escapeHtml(`${b.broken_id} — Borrower Supporting Evidence`)}" class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-lg bg-white border border-sky-200 text-[11px] font-semibold text-sky-800 hover:bg-sky-100">
+                          <i data-lucide="image" class="w-3 h-3"></i>View Borrower Photo
+                        </button>`
+                      : ''
+                  }
+                </div>
+              `
+              : ''
+          }
 
           ${
-            b.resolved
-              ? `<div class="text-xs bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2 text-emerald-950 space-y-0.5">
-                  <p><strong>Resolution:</strong> ${escapeHtml(b.resolution_action || '—')} · <strong>Compensation:</strong> ${escapeHtml(b.compensation_type || '—')}${b.compensation_amount ? ` (${escapeHtml(b.compensation_amount)} THB)` : ''}${b.repair_vendor ? ` · Vendor: ${escapeHtml(b.repair_vendor)}` : ''}</p>
+            isResolved
+              ? `<div class="text-xs bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 text-emerald-950 space-y-0.5">
+                  <p>
+                    <strong>Resolution:</strong> ${escapeHtml(b.resolution_action || b.status || 'Resolved')}
+                    ${b.compensation_type ? ` · <strong>Compensation:</strong> ${escapeHtml(b.compensation_type)}` : ''}
+                    ${b.compensation_amount ? ` (${escapeHtml(b.compensation_amount)} THB)` : ''}
+                    ${b.repair_vendor ? ` · Vendor: ${escapeHtml(b.repair_vendor)}` : ''}
+                  </p>
+                  ${b.resolved_date || b.resolved_at ? `<p class="text-[11px] text-emerald-700">Resolved ${escapeHtml(formatDateTime(b.resolved_date || b.resolved_at))}</p>` : ''}
                   ${b.resolution_notes ? `<p class="text-emerald-800">${escapeHtml(b.resolution_notes)}</p>` : ''}
                 </div>`
               : ''
@@ -2558,14 +3353,27 @@ function renderBrokenCard(b, admin) {
         </div>
       </div>
 
-      ${
-        admin && !b.resolved
-          ? `<button type="button" data-open-resolve-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold self-start lg:self-center shrink-0">
-              <i data-lucide="gavel" class="w-4 h-4"></i>
-              <span>Resolve</span>
-            </button>`
-          : ''
-      }
+      <!-- Actions (Resolved rows show read-only badge, NO Resolve/Respond button) -->
+      <div class="flex flex-wrap items-center gap-2 self-start lg:self-center shrink-0">
+        ${
+          isResolved
+            ? `<span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800">
+                <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                <span>Resolved</span>
+              </span>`
+            : admin
+              ? `<button type="button" data-open-resolve-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold">
+                  <i data-lucide="gavel" class="w-4 h-4"></i>
+                  <span>Resolve</span>
+                </button>`
+              : canBorrowerRespond
+                ? `<button type="button" data-open-borrower-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold">
+                    <i data-lucide="message-square-plus" class="w-4 h-4"></i>
+                    <span>${hasBorrowerResponse ? 'Update Response' : 'Respond / Add Note'}</span>
+                  </button>`
+                : ''
+        }
+      </div>
     </article>
   `;
 }
@@ -2626,7 +3434,7 @@ function renderAiMessages() {
         <i data-lucide="bot" class="w-4 h-4"></i>
       </div>
       <div class="bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-3.5 py-2.5 text-xs sm:text-sm text-slate-700 shadow-sm max-w-[85%]">
-        <p class="font-bold text-slate-900 mb-1">Sawasdee! I'm the RAI Lab AI Assistant.</p>
+        <p class="font-bold text-slate-900 mb-1">Hello! I'm the RAI Lab AI Assistant.</p>
         <p class="leading-relaxed">Ask me about available sensors, room/shelf bins, expiry dates, overdue loans, or broken equipment.</p>
       </div>
     </div>
@@ -2895,14 +3703,9 @@ function bindGlobalEvents() {
         inp.focus();
         inp.setSelectionRange(inp.value.length, inp.value.length);
       }
-    } else if (t.id === 'ops-ledger-search') {
+    } else if (t.id === 'ops-search-input') {
       state.operationsFilters.search = t.value;
-      renderMainView();
-      const inp = document.getElementById('ops-ledger-search');
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      }
+      renderOperationsSubtabContent();
     } else if (t.id === 'broken-search-input') {
       state.brokenFilters.search = t.value;
       renderMainView();
@@ -2936,14 +3739,8 @@ function bindGlobalEvents() {
       state.inventoryFilters.pool = t.value;
       state.inventoryFilters.page = 1;
       renderInventoryGrid();
-    } else if (t.id === 'loans-status-select') {
-      state.loansFilters.status = t.value;
-      renderMyLoansList();
     } else if (t.id === 'approvals-advisor-filter') {
       state.approvalsFilters.advisorFilter = t.value;
-      renderMainView();
-    } else if (t.id === 'ops-ledger-status') {
-      state.operationsFilters.status = t.value;
       renderMainView();
     } else if (t.id === 'broken-issue-filter') {
       state.brokenFilters.issueType = t.value;
@@ -2951,20 +3748,42 @@ function bindGlobalEvents() {
     } else if (t.dataset.cartField) {
       updateCartItem(t.dataset.cartKey, { [t.dataset.cartField]: t.value });
     } else if (t.dataset.approvalCheck) {
+      if (t.disabled) return;
       const txId = t.dataset.approvalCheck;
+      const loan = getLoanById(txId);
+      if (loan && (loan.effective_status || loan.status) !== 'Pending Approval') {
+        t.checked = false;
+        return;
+      }
       const set = new Set(state.approvalsFilters.selectedTxIds);
       if (t.checked) set.add(txId);
       else set.delete(txId);
       state.approvalsFilters.selectedTxIds = Array.from(set);
+      // Keep parent batch checkbox synced with enabled Pending Approval rows
+      const batchId = t.dataset.batchId;
+      if (batchId) {
+        const batchCb = document.querySelector(`[data-select-batch="${CSS.escape(batchId)}"]`);
+        if (batchCb && !batchCb.disabled) {
+          const enabledRows = Array.from(
+            document.querySelectorAll(`[data-approval-check][data-batch-id="${CSS.escape(batchId)}"]:not(:disabled)`)
+          );
+          batchCb.checked = enabledRows.length > 0 && enabledRows.every((cb) => cb.checked);
+        }
+      }
       updateBulkSelectionUI();
     } else if (t.dataset.selectBatch) {
+      if (t.disabled) return;
       const batchId = t.dataset.selectBatch;
       const set = new Set(state.approvalsFilters.selectedTxIds);
-      document.querySelectorAll(`[data-approval-check][data-batch-id="${CSS.escape(batchId)}"]`).forEach((cb) => {
-        cb.checked = t.checked;
-        if (t.checked) set.add(cb.dataset.approvalCheck);
-        else set.delete(cb.dataset.approvalCheck);
-      });
+      document
+        .querySelectorAll(`[data-approval-check][data-batch-id="${CSS.escape(batchId)}"]:not(:disabled)`)
+        .forEach((cb) => {
+          const loan = getLoanById(cb.dataset.approvalCheck);
+          if (loan && (loan.effective_status || loan.status) !== 'Pending Approval') return;
+          cb.checked = t.checked;
+          if (t.checked) set.add(cb.dataset.approvalCheck);
+          else set.delete(cb.dataset.approvalCheck);
+        });
       state.approvalsFilters.selectedTxIds = Array.from(set);
       updateBulkSelectionUI();
     }
@@ -3033,6 +3852,8 @@ function bindGlobalEvents() {
         showToast(`Switching to ${switched.full_name} (${switched.role})…`, 'info', 2200);
         state.inventoryFilters.page = 1;
         state.inventoryFilters.pool = 'all';
+        state.loansFilters = { search: '', section: 'active_overdue', activeFilter: 'all' };
+        state.operationsFilters.activeFilter = 'all';
         await loadDashboard({ refresh: true, silent: true });
       }
       return;
@@ -3047,20 +3868,28 @@ function bindGlobalEvents() {
     // Navigation Tabs
     const tabBtn = target.closest('[data-tab]');
     if (tabBtn) {
+      if (tabBtn.dataset.tab === 'loans') {
+        state.loansFilters.activeFilter = 'all';
+      }
       setActiveTab(tabBtn.dataset.tab);
       return;
     }
 
-    // KPI Navigation Shortcuts
+    // KPI Navigation Shortcuts (supports tab:filter:subfilter for 1-for-1 Active/Overdue matching)
     const kpiBtn = target.closest('[data-kpi-nav]');
     if (kpiBtn) {
-      const [tab, filter] = kpiBtn.dataset.kpiNav.split(':');
+      const [tab, filter, subfilter] = kpiBtn.dataset.kpiNav.split(':');
       if (tab === 'inventory') {
         state.inventoryFilters = { search: '', category: 'all', location: 'all', pool: 'all', status: filter || 'all', page: 1 };
       } else if (tab === 'loans') {
-        state.loansFilters = { search: '', status: filter || 'all' };
+        state.loansFilters = {
+          search: '',
+          section: filter || 'active_overdue',
+          activeFilter: subfilter || 'all',
+        };
       } else if (tab === 'operations' && filter) {
         state.operationsFilters.subtab = filter;
+        state.operationsFilters.activeFilter = subfilter || 'all';
       } else if (tab === 'broken' && filter) {
         state.brokenFilters.status = filter;
       }
@@ -3080,6 +3909,18 @@ function bindGlobalEvents() {
       } else if (act === 'goto_ops_returns') {
         state.operationsFilters.subtab = 'returns';
         setActiveTab('operations');
+      } else if (act === 'goto_ops_active') {
+        state.operationsFilters.subtab = 'active';
+        state.operationsFilters.activeFilter = 'all';
+        setActiveTab('operations');
+      } else if (act === 'goto_ops_active_only') {
+        state.operationsFilters.subtab = 'active';
+        state.operationsFilters.activeFilter = 'Active';
+        setActiveTab('operations');
+      } else if (act === 'goto_ops_overdue') {
+        state.operationsFilters.subtab = 'active';
+        state.operationsFilters.activeFilter = 'Overdue';
+        setActiveTab('operations');
       } else if (act === 'goto_ops_inspection') {
         state.operationsFilters.subtab = 'inspection';
         setActiveTab('operations');
@@ -3093,7 +3934,7 @@ function bindGlobalEvents() {
         state.inventoryFilters = { search: '', category: 'all', location: 'all', pool: 'all', status: 'expiring', page: 1 };
         setActiveTab('inventory');
       } else if (act === 'goto_loan') {
-        state.loansFilters = { search: targetId || '', status: 'all' };
+        state.loansFilters = { search: targetId || '', section: 'all', activeFilter: 'all' };
         setActiveTab('loans');
       }
       return;
@@ -3169,6 +4010,22 @@ function bindGlobalEvents() {
     const resolveCorrBtn = target.closest('[data-open-resolve-corrective]');
     if (resolveCorrBtn) return openResolveCorrectiveModal(resolveCorrBtn.dataset.openResolveCorrective, showToast);
 
+    const borrowerCorrBtn = target.closest('[data-open-borrower-corrective]');
+    if (borrowerCorrBtn) return openBorrowerCorrectiveModal(borrowerCorrBtn.dataset.openBorrowerCorrective, showToast);
+
+    const gotoBrokenBtn = target.closest('[data-goto-broken]');
+    if (gotoBrokenBtn) {
+      state.brokenFilters.status = gotoBrokenBtn.dataset.gotoBroken || 'open';
+      setActiveTab('broken');
+      return;
+    }
+
+    if (target.closest('[data-toggle-ops-completed]')) {
+      state.operationsFilters.completedExpanded = !state.operationsFilters.completedExpanded;
+      renderOperationsSubtabContent();
+      return;
+    }
+
     // Cancel Pending / Waiting Request
     const cancelBtn = target.closest('[data-cancel-req]');
     if (cancelBtn) {
@@ -3188,11 +4045,27 @@ function bindGlobalEvents() {
       return;
     }
 
-    // Selective Single-Row Stage 2 Review (Approve / Reject)
+    // Selective Single-Row Review (Approve / Override & Approve / Reject)
     const reviewBtn = target.closest('[data-review-tx]');
     if (reviewBtn) {
+      if (reviewBtn.disabled) return;
       const txId = reviewBtn.dataset.reviewTx;
       const decision = reviewBtn.dataset.reviewDecision;
+      const loan = getLoanById(txId);
+      const isPendingAdvisor =
+        (loan?.effective_status || loan?.status) === 'Pending Advisor' ||
+        reviewBtn.dataset.overrideAdvisor === '1';
+
+      if (isPendingAdvisor) {
+        if (!isAdmin()) {
+          showToast('Waiting for advisor email confirmation.', 'warning');
+          return;
+        }
+        if (!window.confirm('Advisor has not confirmed via email yet. Override and proceed?')) {
+          return;
+        }
+      }
+
       const vals = readSelectiveRowValues(txId);
       setButtonLoading(reviewBtn, true, decision === 'approve' ? 'Approving…' : 'Rejecting…');
       try {
@@ -3203,10 +4076,17 @@ function bindGlobalEvents() {
           approved_due_date: decision === 'approve' ? vals.approved_due_date : undefined,
           assigned_units: decision === 'approve' ? vals.assigned_units : '',
           approval_notes: vals.approval_notes,
+          ...(isPendingAdvisor ? { override_advisor: true } : {}),
         });
         await loadDashboard({ refresh: true, silent: true });
         showToast(
-          `${txId} ${decision === 'approve' ? 'approved (stock allocated)' : 'rejected'}.${previewSuffix()}`,
+          `${txId} ${
+            decision === 'approve'
+              ? isPendingAdvisor
+                ? 'approved via Admin override (stock allocated)'
+                : 'approved (stock allocated)'
+              : 'rejected'
+          }.${previewSuffix()}`,
           decision === 'approve' ? 'success' : 'info'
         );
       } catch (err) {
@@ -3218,11 +4098,14 @@ function bindGlobalEvents() {
       return;
     }
 
-    // Bulk Stage 2 Review (Approve / Reject Selected)
+    // Bulk Review (Approve / Reject Selected — strictly Pending Approval rows only)
     const bulkBtn = target.closest('[data-bulk-decision]');
     if (bulkBtn && !bulkBtn.disabled) {
       const decision = bulkBtn.dataset.bulkDecision;
-      const selectedIds = [...state.approvalsFilters.selectedTxIds];
+      const selectedIds = state.approvalsFilters.selectedTxIds.filter((txId) => {
+        const loan = getLoanById(txId);
+        return !loan || (loan.effective_status || loan.status) === 'Pending Approval';
+      });
       if (selectedIds.length === 0) return;
 
       const sharedNote = document.getElementById('bulk-approval-notes')?.value?.trim() || '';
@@ -3263,11 +4146,33 @@ function bindGlobalEvents() {
       return;
     }
 
-    // Admin Operations Sub-tabs
+    // My Loans Section Sub-Tabs & Active/Overdue Filter
+    const loansSecBtn = target.closest('[data-loans-section]');
+    if (loansSecBtn) {
+      state.loansFilters.section = loansSecBtn.dataset.loansSection;
+      state.loansFilters.activeFilter = 'all';
+      renderMainView();
+      return;
+    }
+    const loansActiveBtn = target.closest('[data-loans-active-filter]');
+    if (loansActiveBtn) {
+      state.loansFilters.activeFilter = loansActiveBtn.dataset.loansActiveFilter;
+      renderMyLoansList();
+      return;
+    }
+
+    // Admin Operations Sub-tabs & Active/Overdue Filter
     const opsSubBtn = target.closest('[data-ops-subtab]');
     if (opsSubBtn) {
       state.operationsFilters.subtab = opsSubBtn.dataset.opsSubtab;
+      state.operationsFilters.activeFilter = 'all';
       renderMainView();
+      return;
+    }
+    const opsActiveBtn = target.closest('[data-ops-active-filter]');
+    if (opsActiveBtn) {
+      state.operationsFilters.activeFilter = opsActiveBtn.dataset.opsActiveFilter;
+      renderOperationsSubtabContent();
       return;
     }
 
@@ -3300,7 +4205,7 @@ function bindGlobalEvents() {
       e.preventDefault();
       const item = getItemById(form.dataset.itemId);
       if (!item) return;
-      const pool_type = form.querySelector('#cart-add-pool')?.value || 'Public';
+      const pool_type = form.querySelector('#cart-add-pool')?.value || getDefaultPoolForRole();
       const qty = Number(form.querySelector('#cart-add-qty')?.value || 1);
       const due_date = form.querySelector('#cart-add-due')?.value || '';
       const notes = form.querySelector('#cart-add-notes')?.value?.trim() || '';
@@ -3311,7 +4216,13 @@ function bindGlobalEvents() {
         return;
       }
       closeModal('modal-borrow');
-      showToast(`Added ${item.name} (×${qty} · ${pool_type}) to Request Cart.`, 'success', 3000);
+      showToast(
+        isAdmin()
+          ? `Added ${item.name} (×${qty} · ${pool_type}) to Request Cart.`
+          : `Added ${item.name} (×${qty}) to Request Cart.`,
+        'success',
+        3000
+      );
       return;
     }
 
@@ -3340,6 +4251,7 @@ function bindGlobalEvents() {
           'success',
           5000
         );
+        state.loansFilters = { search: '', section: 'pending', activeFilter: 'all' };
         setActiveTab('loans');
       } catch (err) {
         if (err?.authError) return;
@@ -3361,7 +4273,7 @@ function bindGlobalEvents() {
           tx_id,
           requested_qty: Number(form.querySelector('#edit-req-qty')?.value || 1),
           requested_due_date: form.querySelector('#edit-req-due')?.value || '',
-          pool_type: form.querySelector('#edit-req-pool')?.value || 'Public',
+          pool_type: form.querySelector('#edit-req-pool')?.value || getDefaultPoolForRole(),
           user_notes: form.querySelector('#edit-req-notes')?.value?.trim() || '',
         });
         closeModal('modal-action');
@@ -3376,7 +4288,7 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 4. Submit User Return (`submit_user_return`, Stage 6: photo + location required)
+    // 4. Submit User Return (`submit_user_return`, photo + location required)
     if (form.id === 'form-user-return') {
       e.preventDefault();
       const tx_id = form.dataset.txId;
@@ -3405,7 +4317,7 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 5. Confirm Handover (`confirm_handover`, Stage 3 Admin)
+    // 5. Confirm Handover (`confirm_handover`, Admin)
     if (form.id === 'form-confirm-handover') {
       e.preventDefault();
       const tx_id = form.dataset.txId;
@@ -3428,7 +4340,7 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 6. Confirm Receipt / Admin Takes (`confirm_return`, Stage 7 Admin)
+    // 6. Confirm Receipt / Admin Takes (`confirm_return`, Admin)
     if (form.id === 'form-confirm-return') {
       e.preventDefault();
       const tx_id = form.dataset.txId;
@@ -3461,7 +4373,7 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 7. Inspect Return (`inspect_return`, Stage 8 Admin)
+    // 7. Inspect Return (`inspect_return`, Admin)
     if (form.id === 'form-inspect-return') {
       e.preventDefault();
       const tx_id = form.dataset.txId;
@@ -3503,7 +4415,7 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 8. Resolve Corrective Case (`resolve_corrective`, Stage 9/10 Admin)
+    // 8. Resolve Corrective Case (`resolve_corrective`, Admin)
     if (form.id === 'form-resolve-corrective') {
       e.preventDefault();
       const broken_id = form.dataset.brokenId;
@@ -3539,6 +4451,40 @@ function bindGlobalEvents() {
       } catch (err) {
         if (err?.authError) return;
         showToast(err?.message || 'Resolution failed.', 'error', 6000);
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+      return;
+    }
+
+    // 8B. Submit Borrower Corrective Note (`submit_borrower_corrective_note`, Student / Lecturer)
+    if (form.id === 'form-borrower-corrective') {
+      e.preventDefault();
+      const broken_id = form.dataset.brokenId;
+      const borrower_action = form.querySelector('#borrcorr-action')?.value?.trim() || '';
+      const borrower_note = form.querySelector('#borrcorr-note')?.value?.trim() || '';
+      const evidence_url = form.querySelector('#borrcorr-photo-url')?.value?.trim() || '';
+
+      if (!borrower_action || !borrower_note) {
+        showToast('Please pick a proposed action and enter your note.', 'warning');
+        return;
+      }
+
+      const submitBtn = form.querySelector('button[type="submit"]');
+      setButtonLoading(submitBtn, true, 'Submitting Response…');
+      try {
+        await submitBorrowerCorrectiveNote({
+          broken_id,
+          borrower_action,
+          borrower_note,
+          evidence_url,
+        });
+        closeModal('modal-action');
+        await loadDashboard({ refresh: true, silent: true });
+        showToast(`Response submitted for case ${broken_id}.${previewSuffix()}`, 'success', 4500);
+      } catch (err) {
+        if (err?.authError) return;
+        showToast(err?.message || 'Could not submit response.', 'error', 5500);
       } finally {
         setButtonLoading(submitBtn, false);
       }

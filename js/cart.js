@@ -2,8 +2,9 @@
  * RAI Inventory Web App — Persistent Shopping Cart Drawer (v3)
  * ---------------------------------------------------------------------------
  * Persists multi-item cart requests in localStorage (`rai_cart_v3`), supports
- * BULK items (no finite stock cap), Lecturer+ Public/Reserved pool selection,
- * optional Advisor Email confirmation link, and batch submission via submit_cart.
+ * BULK items (no finite stock cap), Admin-only Public/Reserved pool selection
+ * (with seamless Auto/Public allocation for non-Admins), optional Advisor Email
+ * confirmation link, and batch submission via submit_cart.
  */
 
 import {
@@ -13,7 +14,9 @@ import {
   toYmd,
   getItemById,
   getEffectiveUser,
-  canBorrowFromReserved,
+  isAdmin,
+  getDefaultPoolForRole,
+  getVisibleStockCounts,
   parseNumber,
 } from './state.js';
 
@@ -61,19 +64,66 @@ export function isCartDrawerOpen() {
   return isCartOpen;
 }
 
-export function addToCart({ item, pool_type = 'Public', qty = 1, due_date = '', notes = '' }) {
-  if (!item || !item.item_id) return { ok: false, error: 'Invalid item.' };
+function resolveRolePool(requestedPool) {
+  if (isAdmin()) {
+    return requestedPool === 'Reserved' ? 'Reserved' : 'Public';
+  }
+  return getDefaultPoolForRole(); // 'Public' for Student, 'Auto' for Lecturer/Supervisor
+}
 
-  const cleanPool = canBorrowFromReserved() && pool_type === 'Reserved' ? 'Reserved' : 'Public';
-  const requestedQty = Math.max(1, Math.floor(parseNumber(qty, 1)));
-  const maxPoolStock = item.is_bulk
-    ? 99999
-    : cleanPool === 'Reserved'
+function getMaxStockForCartItem(item, pool) {
+  if (!item) return 9999;
+  if (item.is_bulk) return 99999;
+  if (isAdmin()) {
+    return pool === 'Reserved'
       ? parseNumber(item.reserved_available_qty, 0)
       : parseNumber(item.public_available_qty, 0);
+  }
+  return getVisibleStockCounts(item, false).available_qty;
+}
+
+export function syncCartPoolsForRole() {
+  if (isAdmin()) return;
+  const targetPool = getDefaultPoolForRole();
+  let changed = false;
+  const merged = new Map();
+
+  cartState.items.forEach((it) => {
+    const nextKey = `${it.item_id}::${targetPool}`;
+    if (it.pool_type !== targetPool || it.key !== nextKey) {
+      changed = true;
+    }
+    if (merged.has(nextKey)) {
+      const existing = merged.get(nextKey);
+      existing.qty += Math.max(1, parseNumber(it.qty, 1));
+      changed = true;
+    } else {
+      merged.set(nextKey, { ...it, pool_type: targetPool, key: nextKey });
+    }
+  });
+
+  if (changed) {
+    cartState.items = Array.from(merged.values());
+    saveCartToStorage();
+    updateCartBadges();
+  }
+}
+
+export function addToCart({ item, pool_type = '', qty = 1, due_date = '', notes = '' }) {
+  if (!item || !item.item_id) return { ok: false, error: 'Invalid item.' };
+
+  const admin = isAdmin();
+  const cleanPool = resolveRolePool(pool_type);
+  const requestedQty = Math.max(1, Math.floor(parseNumber(qty, 1)));
+  const maxPoolStock = getMaxStockForCartItem(item, cleanPool);
 
   if (!item.is_bulk && maxPoolStock <= 0) {
-    return { ok: false, error: `No ${cleanPool} stock available for ${item.name}.` };
+    return {
+      ok: false,
+      error: admin
+        ? `No ${cleanPool} stock available for ${item.name}.`
+        : `No stock currently available for ${item.name}.`,
+    };
   }
 
   const key = `${item.item_id}::${cleanPool}`;
@@ -115,7 +165,7 @@ export function updateCartItem(key, patch = {}) {
   const liveItem = getItemById(entry.item_id);
   const isBulk = liveItem ? liveItem.is_bulk : entry.is_bulk;
 
-  if (patch.pool_type !== undefined && canBorrowFromReserved()) {
+  if (patch.pool_type !== undefined && isAdmin()) {
     const nextPool = patch.pool_type === 'Reserved' ? 'Reserved' : 'Public';
     const nextKey = `${entry.item_id}::${nextPool}`;
     if (nextKey !== entry.key) {
@@ -136,10 +186,7 @@ export function updateCartItem(key, patch = {}) {
   if (patch.qty !== undefined) {
     let q = Math.max(1, Math.floor(parseNumber(patch.qty, 1)));
     if (!isBulk && liveItem) {
-      const cap =
-        entry.pool_type === 'Reserved'
-          ? parseNumber(liveItem.reserved_available_qty, 1)
-          : parseNumber(liveItem.public_available_qty, 1);
+      const cap = getMaxStockForCartItem(liveItem, entry.pool_type);
       if (cap > 0) q = Math.min(cap, q);
     }
     entry.qty = q;
@@ -219,21 +266,11 @@ export function renderCartDrawer() {
 
   const user = getEffectiveUser();
   const restricted = user && String(user.standing || 'Good').trim() !== 'Good';
-  const allowReserved = canBorrowFromReserved();
+  const admin = isAdmin();
   const todayStr = toYmd(getTodayMidnight());
 
-  // Automatically downgrade Reserved items to Public if user switched to Student in Demo Mode
-  let downgraded = false;
-  if (!allowReserved) {
-    cartState.items.forEach((it) => {
-      if (it.pool_type === 'Reserved') {
-        it.pool_type = 'Public';
-        it.key = `${it.item_id}::Public`;
-        downgraded = true;
-      }
-    });
-    if (downgraded) saveCartToStorage();
-  }
+  // Normalize non-Admin cart items to role-appropriate pool ('Public' for Student, 'Auto' for Lecturer/Supervisor)
+  syncCartPoolsForRole();
 
   if (cartState.items.length === 0) {
     body.innerHTML = `
@@ -267,7 +304,7 @@ export function renderCartDrawer() {
 
       <div class="p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-[11px] text-amber-950 flex items-start gap-2">
         <i data-lucide="info" class="w-4 h-4 text-[#D97706] shrink-0 mt-0.5"></i>
-        <span>Stock is <strong>not deducted</strong> upon cart submission — allocation occurs at <strong>Stage 2 (Approval)</strong>.</span>
+        <span>Stock is <strong>not deducted</strong> upon cart submission — allocation occurs upon <strong>Approval</strong>.</span>
       </div>
 
       ${cartState.items
@@ -275,14 +312,11 @@ export function renderCartDrawer() {
           const liveItem = getItemById(entry.item_id);
           const isBulk = liveItem ? liveItem.is_bulk : entry.is_bulk;
           const hasReserved =
-            allowReserved &&
+            admin &&
             liveItem &&
             (liveItem.reserved_total_qty > 0 || liveItem.reserved_available_qty > 0);
-          const maxQty = isBulk
-            ? 9999
-            : entry.pool_type === 'Reserved'
-              ? Math.max(1, parseNumber(liveItem?.reserved_available_qty, entry.qty))
-              : Math.max(1, parseNumber(liveItem?.public_available_qty, entry.qty));
+          const liveMax = liveItem ? getMaxStockForCartItem(liveItem, entry.pool_type) : entry.qty;
+          const maxQty = isBulk ? 9999 : Math.max(1, liveMax);
 
           return `
             <div class="p-3.5 rounded-2xl bg-white border border-slate-200 shadow-sm space-y-2.5" data-cart-row="${escapeHtml(entry.key)}">
@@ -295,11 +329,15 @@ export function renderCartDrawer() {
                         ? `<span class="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">BULK</span>`
                         : ''
                     }
-                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                      entry.pool_type === 'Reserved'
-                        ? 'bg-sky-50 text-sky-800 border-sky-200'
-                        : 'bg-orange-50 text-[#EA580C] border-orange-200'
-                    }">${escapeHtml(entry.pool_type)} Pool</span>
+                    ${
+                      admin
+                        ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                            entry.pool_type === 'Reserved'
+                              ? 'bg-sky-50 text-sky-800 border-sky-200'
+                              : 'bg-orange-50 text-[#EA580C] border-orange-200'
+                          }">${escapeHtml(entry.pool_type === 'Reserved' ? 'Reserved' : 'Public')} Pool</span>`
+                        : `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-slate-50 text-slate-600 border-slate-200">Available: ${isBulk ? 'BULK' : escapeHtml(liveMax)}</span>`
+                    }
                   </div>
                   <h4 class="text-xs sm:text-sm font-extrabold text-slate-900 mt-1 leading-snug">${escapeHtml(liveItem?.name || entry.name)}</h4>
                 </div>

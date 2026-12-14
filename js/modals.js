@@ -4,12 +4,13 @@
  * Builds interactive modals for:
  *  - Reusable compressed photo uploader (using CONFIG.IMAGE_MAX_DIMENSION_PX & quality)
  *  - Add-to-Cart modal (Public/Reserved pool selector, Bulk support)
- *  - Edit Request modal (Stage 1/2)
- *  - User Return modal (Stage 6: photo + location required)
- *  - Confirm Handover modal (Stage 3: Admin)
- *  - Confirm Receipt & Admin Takes Reclaim modals (Stage 7: Admin)
- *  - Return Inspection modal (Stage 8: live Good + Damaged + Lost === approved_qty)
- *  - Corrective Resolution modal (Stage 9/10: strict Sheet11 Damaged/Lost rules)
+ *  - Edit Request modal (Pending requests)
+ *  - User Return modal (photo + location required)
+ *  - Confirm Handover modal (Admin)
+ *  - Confirm Receipt & Admin Takes Reclaim modals (Admin)
+ *  - Return Inspection modal (live Good + Damaged + Lost === approved_qty)
+ *  - Corrective Resolution modal (Admin Restock vs. Write-Off rules)
+ *  - Borrower Corrective Response modal (Student & Lecturer dispute / note)
  *  - Admin Stock Editor modal (Add / Edit Item, Bulk toggle, Public/Reserved split)
  */
 
@@ -20,10 +21,13 @@ import {
   getDisplayImageUrl,
   getTodayMidnight,
   toYmd,
+  formatDateTime,
   getDefaultDueDate,
   getExpiryInfo,
   checkItemCartEligibility,
-  canBorrowFromReserved,
+  isAdmin,
+  getDefaultPoolForRole,
+  getVisibleStockCounts,
   getItemById,
   getEnrichedLoans,
   getEnrichedBrokenInventory,
@@ -222,16 +226,18 @@ export function openAddToCartModal(itemId, notify) {
   const expiry = getExpiryInfo(item);
   const todayStr = toYmd(getTodayMidnight());
   const defaultDue = getDefaultDueDate();
-  const allowReserved = canBorrowFromReserved();
-  const hasReserved = allowReserved && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
-  const defaultPool = eligibility.pools[0] || 'Public';
+  const admin = isAdmin();
+  const hasReserved = admin && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
+  const defaultPool = admin ? eligibility.pools[0] || 'Public' : getDefaultPoolForRole();
+  const visibleCounts = getVisibleStockCounts(item, admin);
 
-  const getPoolMax = (pool) =>
-    item.is_bulk
-      ? 9999
-      : pool === 'Reserved'
-        ? Math.max(1, item.reserved_available_qty)
-        : Math.max(1, item.public_available_qty);
+  const getPoolMax = (pool) => {
+    if (item.is_bulk) return 9999;
+    if (!admin) return Math.max(1, visibleCounts.available_qty);
+    return pool === 'Reserved'
+      ? Math.max(1, item.reserved_available_qty)
+      : Math.max(1, item.public_available_qty);
+  };
 
   content.innerHTML = `
     <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-3">
@@ -250,32 +256,53 @@ export function openAddToCartModal(itemId, notify) {
 
     <form id="form-add-to-cart" data-item-id="${escapeHtml(item.item_id)}" class="p-5 space-y-4">
       <!-- Availability Summary -->
-      <div class="grid ${hasReserved ? 'grid-cols-3' : 'grid-cols-2'} gap-2 text-center">
-        <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-          <div class="text-[10px] font-bold uppercase text-slate-400">Public Pool</div>
-          <div class="text-sm font-extrabold font-mono-code text-slate-900 mt-0.5">
-            ${item.is_bulk ? 'BULK' : `${escapeHtml(item.public_available_qty)} / ${escapeHtml(item.public_total_qty)}`}
-          </div>
-        </div>
-        ${
-          hasReserved
-            ? `
-              <div class="p-2.5 rounded-xl bg-sky-50/70 border border-sky-200">
-                <div class="text-[10px] font-bold uppercase text-sky-600">Reserved Pool</div>
-                <div class="text-sm font-extrabold font-mono-code text-sky-900 mt-0.5">
-                  ${item.is_bulk ? 'BULK' : `${escapeHtml(item.reserved_available_qty)} / ${escapeHtml(item.reserved_total_qty)}`}
+      ${
+        admin
+          ? `
+            <div class="grid ${hasReserved ? 'grid-cols-3' : 'grid-cols-2'} gap-2 text-center">
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div class="text-[10px] font-bold uppercase text-slate-400">Public Pool</div>
+                <div class="text-sm font-extrabold font-mono-code text-slate-900 mt-0.5">
+                  ${item.is_bulk ? 'BULK' : `${escapeHtml(item.public_available_qty)} / ${escapeHtml(item.public_total_qty)}`}
                 </div>
               </div>
-            `
-            : ''
-        }
-        <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-          <div class="text-[10px] font-bold uppercase text-slate-400">Expiry / Status</div>
-          <div class="text-xs font-bold ${
-            expiry.state === 'expired' ? 'text-red-600' : expiry.state === 'expiring_7d' ? 'text-[#EA580C]' : 'text-slate-800'
-          } mt-1 truncate">${escapeHtml(expiry.state !== 'none' ? expiry.shortLabel : item.item_status)}</div>
-        </div>
-      </div>
+              ${
+                hasReserved
+                  ? `
+                    <div class="p-2.5 rounded-xl bg-sky-50/70 border border-sky-200">
+                      <div class="text-[10px] font-bold uppercase text-sky-600">Reserved Pool</div>
+                      <div class="text-sm font-extrabold font-mono-code text-sky-900 mt-0.5">
+                        ${item.is_bulk ? 'BULK' : `${escapeHtml(item.reserved_available_qty)} / ${escapeHtml(item.reserved_total_qty)}`}
+                      </div>
+                    </div>
+                  `
+                  : ''
+              }
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div class="text-[10px] font-bold uppercase text-slate-400">Expiry / Status</div>
+                <div class="text-xs font-bold ${
+                  expiry.state === 'expired' ? 'text-red-600' : expiry.state === 'expiring_7d' ? 'text-[#EA580C]' : 'text-slate-800'
+                } mt-1 truncate">${escapeHtml(expiry.state !== 'none' ? expiry.shortLabel : item.item_status)}</div>
+              </div>
+            </div>
+          `
+          : `
+            <div class="grid grid-cols-2 gap-2 text-center">
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div class="text-[10px] font-bold uppercase text-slate-400">Available</div>
+                <div class="text-sm font-extrabold font-mono-code text-slate-900 mt-0.5">
+                  ${item.is_bulk ? 'BULK' : escapeHtml(visibleCounts.available_qty)}
+                </div>
+              </div>
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div class="text-[10px] font-bold uppercase text-slate-400">Expiry / Status</div>
+                <div class="text-xs font-bold ${
+                  expiry.state === 'expired' ? 'text-red-600' : expiry.state === 'expiring_7d' ? 'text-[#EA580C]' : 'text-slate-800'
+                } mt-1 truncate">${escapeHtml(expiry.state !== 'none' ? expiry.shortLabel : item.item_status)}</div>
+              </div>
+            </div>
+          `
+      }
 
       ${
         !eligibility.allowed
@@ -313,7 +340,7 @@ export function openAddToCartModal(itemId, notify) {
               </select>
             </div>
           `
-          : `<input type="hidden" id="cart-add-pool" name="pool_type" value="Public" />`
+          : `<input type="hidden" id="cart-add-pool" name="pool_type" value="${escapeHtml(defaultPool)}" />`
       }
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -407,8 +434,9 @@ export function openEditRequestModal(txId) {
   if (!modal || !content) return;
 
   const item = loan.item;
-  const allowReserved = canBorrowFromReserved();
-  const hasReserved = allowReserved && item && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
+  const admin = isAdmin();
+  const hasReserved = admin && item && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
+  const defaultHiddenPool = admin ? loan.pool_type || 'Public' : getDefaultPoolForRole();
   const todayStr = toYmd(getTodayMidnight());
 
   content.innerHTML = `
@@ -425,7 +453,7 @@ export function openEditRequestModal(txId) {
     <form id="form-edit-request" data-tx-id="${escapeHtml(loan.tx_id)}" class="p-5 space-y-4">
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
         <p class="font-extrabold text-slate-900">${escapeHtml(loan.displayName)}</p>
-        <p class="text-slate-500 font-mono-code mt-0.5">${escapeHtml(loan.item_id)} · Current Status: ${escapeHtml(loan.status)}</p>
+        <p class="text-slate-500 font-mono-code mt-0.5">${escapeHtml(loan.item_id)} · Current Status: ${escapeHtml(loan.effective_status || loan.status)}</p>
       </div>
 
       ${
@@ -439,7 +467,7 @@ export function openEditRequestModal(txId) {
               </select>
             </div>
           `
-          : `<input type="hidden" id="edit-req-pool" name="pool_type" value="${escapeHtml(loan.pool_type || 'Public')}" />`
+          : `<input type="hidden" id="edit-req-pool" name="pool_type" value="${escapeHtml(defaultHiddenPool)}" />`
       }
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -492,7 +520,7 @@ export function openEditRequestModal(txId) {
 }
 
 /* =========================================================================
- * 3. USER RETURN MODAL (Stage 6: Requires Photo + Return Location)
+ * 3. USER RETURN MODAL (Requires Photo + Return Location)
  * ========================================================================= */
 
 export function openUserReturnModal(txId, notify) {
@@ -507,7 +535,7 @@ export function openUserReturnModal(txId, notify) {
     <div class="px-5 py-4 border-b border-teal-100 bg-teal-50/70 flex items-center justify-between">
       <div>
         <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-teal-600 text-white">${escapeHtml(loan.tx_id)}</span>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">Submit Equipment Return (Stage 6)</h3>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Submit Equipment Return</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
@@ -565,7 +593,7 @@ export function openUserReturnModal(txId, notify) {
 }
 
 /* =========================================================================
- * 4. STAGE 3 HANDOVER MODAL (Admin: Waiting for Collection -> Active)
+ * 4. HANDOVER MODAL (Admin: Waiting for Collection -> Active)
  * ========================================================================= */
 
 export function openHandoverModal(txId, notify) {
@@ -582,7 +610,7 @@ export function openHandoverModal(txId, notify) {
     <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between">
       <div>
         <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-[#F97316] text-white">${escapeHtml(loan.tx_id)}</span>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">Stage 3 · Confirm Physical Handover</h3>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Confirm Physical Handover</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
@@ -628,7 +656,7 @@ export function openHandoverModal(txId, notify) {
 }
 
 /* =========================================================================
- * 5. STAGE 7 CONFIRM RECEIPT & ADMIN TAKES (RECLAIM) MODALS (Admin)
+ * 5. RETURN CONFIRMATION & ADMIN TAKES (RECLAIM) MODALS (Admin)
  * ========================================================================= */
 
 export function openConfirmReturnModal(txId, { mode = 'confirm' } = {}, notify) {
@@ -647,7 +675,7 @@ export function openConfirmReturnModal(txId, { mode = 'confirm' } = {}, notify) 
       <div>
         <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded ${isAdminTakes ? 'bg-[#D97706]' : 'bg-emerald-600'} text-white">${escapeHtml(loan.tx_id)}</span>
         <h3 class="text-base font-extrabold text-slate-900 mt-1">
-          ${isAdminTakes ? 'Stage 7 · Admin Takes (Direct Reclaim)' : 'Stage 7 · Confirm User Return Receipt'}
+          ${isAdminTakes ? 'Admin Takes (Direct Reclaim)' : 'Return Confirmation — Confirm Receipt'}
         </h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
@@ -669,7 +697,7 @@ export function openConfirmReturnModal(txId, { mode = 'confirm' } = {}, notify) 
             ? `<p><strong>User Note:</strong> "${escapeHtml(loan.return_user_note)}"</p>`
             : ''
         }
-        <p class="text-indigo-700 font-semibold pt-0.5">Advances loan to <strong>Pending Inspection (Stage 8)</strong>.</p>
+        <p class="text-indigo-700 font-semibold pt-0.5">Advances loan to <strong>Pending Inspection</strong>.</p>
       </div>
 
       ${
@@ -738,7 +766,7 @@ export function openConfirmReturnModal(txId, { mode = 'confirm' } = {}, notify) 
 }
 
 /* =========================================================================
- * 6. STAGE 8 INSPECTION MODAL (Split approved_qty -> Good + Damaged + Lost)
+ * 6. INSPECTION MODAL (Split approved_qty -> Good + Damaged + Lost)
  * ========================================================================= */
 
 export function openInspectReturnModal(txId, notify) {
@@ -755,7 +783,7 @@ export function openInspectReturnModal(txId, notify) {
     <div class="px-5 py-4 border-b border-indigo-100 bg-indigo-50/70 flex items-center justify-between">
       <div>
         <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-600 text-white">${escapeHtml(loan.tx_id)}</span>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">Stage 8 · Physical Return Inspection</h3>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Physical Return Inspection</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
@@ -868,7 +896,7 @@ export function openInspectReturnModal(txId, notify) {
 }
 
 /* =========================================================================
- * 7. STAGE 9/10 CORRECTIVE RESOLUTION MODAL (Strict Sheet11 Rules)
+ * 7. CORRECTIVE RESOLUTION MODAL (Admin — Restock vs. Write-Off Rules)
  * ========================================================================= */
 
 export function openResolveCorrectiveModal(brokenId, notify) {
@@ -881,6 +909,7 @@ export function openResolveCorrectiveModal(brokenId, notify) {
 
   const isLost = String(row.issue_type || '').toLowerCase() === 'lost';
   const maxQty = Math.max(1, parseNumber(row.remaining_qty || row.qty, 1));
+  const hasBorrowerResponse = Boolean(row.borrower_action || row.borrower_note);
 
   content.innerHTML = `
     <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between">
@@ -891,20 +920,39 @@ export function openResolveCorrectiveModal(brokenId, notify) {
             ${escapeHtml(row.issue_type)}
           </span>
         </div>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">Stage 9/10 · Resolve Corrective Case</h3>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Corrective Session — Resolve Case</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
       </button>
     </div>
 
-    <form id="form-resolve-corrective" data-broken-id="${escapeHtml(row.broken_id)}" data-issue-type="${isLost ? 'Lost' : 'Damaged'}" class="p-5 space-y-4">
+    <form id="form-resolve-corrective" data-broken-id="${escapeHtml(row.broken_id)}" data-issue-type="${isLost ? 'Lost' : 'Damaged'}" class="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
         <p class="font-extrabold text-slate-900">${escapeHtml(row.displayName)} (<span class="font-mono-code">${escapeHtml(row.item_id)}</span>)</p>
         <p class="text-slate-600">TX ${escapeHtml(row.tx_id || '—')} · Borrower: <strong>${escapeHtml(row.borrowerDisplayName)}</strong> · Open Qty: <strong class="font-mono-code">${maxQty}</strong></p>
+        ${row.inspection_notes ? `<p class="text-slate-500 pt-0.5">Inspection: ${escapeHtml(row.inspection_notes)}</p>` : ''}
       </div>
 
-      <!-- Sheet11 Rule-Enforced Controls -->
+      ${
+        hasBorrowerResponse
+          ? `
+            <div class="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950 space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-extrabold text-sky-900 inline-flex items-center gap-1.5">
+                  <i data-lucide="message-square-quote" class="w-3.5 h-3.5"></i>
+                  Borrower Response
+                </span>
+                ${row.borrower_updated_at ? `<span class="text-[10px] font-mono-code text-sky-700">${escapeHtml(formatDateTime(row.borrower_updated_at))}</span>` : ''}
+              </div>
+              ${row.borrower_action ? `<p><strong>Proposed Action:</strong> <span class="px-1.5 py-0.5 rounded bg-white border border-sky-200 font-bold">${escapeHtml(row.borrower_action)}</span></p>` : ''}
+              ${row.borrower_note ? `<p class="text-sky-900 leading-relaxed">"${escapeHtml(row.borrower_note)}"</p>` : ''}
+            </div>
+          `
+          : `<p class="text-[11px] text-slate-500 italic">No borrower response submitted yet — Admins can resolve immediately at any time.</p>`
+      }
+
+      <!-- Corrective Policy Controls -->
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label for="corr-action" class="block text-xs font-bold text-slate-700 mb-1">Resolution Action</label>
@@ -929,7 +977,7 @@ export function openResolveCorrectiveModal(brokenId, notify) {
         </div>
       </div>
 
-      <!-- Live Sheet11 Outcome Banner -->
+      <!-- Live Resolution Outcome Banner -->
       <div id="corr-outcome-banner" class="px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between"></div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -967,7 +1015,7 @@ export function openResolveCorrectiveModal(brokenId, notify) {
     </form>
   `;
 
-  // Enforce exact Sheet11 dependency matrix dynamically
+  // Enforce corrective resolution dependency rules dynamically
   const actionEl = document.getElementById('corr-action');
   const compEl = document.getElementById('corr-comp');
   const outcomeEl = document.getElementById('corr-outcome-banner');
@@ -1004,13 +1052,13 @@ export function openResolveCorrectiveModal(brokenId, notify) {
     if (isWriteOff) {
       outcomeEl.className = 'px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between bg-red-50 text-red-900 border-red-200';
       outcomeEl.innerHTML = `
-        <span>Sheet11 Outcome: Permanent stock deduction</span>
+        <span>Resolution Outcome: Permanent stock deduction</span>
         <span class="px-2 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-extrabold uppercase">Write-Off</span>
       `;
     } else {
       outcomeEl.className = 'px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between bg-emerald-50 text-emerald-900 border-emerald-200';
       outcomeEl.innerHTML = `
-        <span>Sheet11 Outcome: Returns resolved units to Usable Inventory (${escapeHtml(row.pool_type)} Pool)</span>
+        <span>Resolution Outcome: Returns resolved units to Usable Inventory (${escapeHtml(row.pool_type)} Pool)</span>
         <span class="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold uppercase">Restock</span>
       `;
     }
@@ -1023,6 +1071,91 @@ export function openResolveCorrectiveModal(brokenId, notify) {
   modal.classList.remove('hidden');
   document.body.classList.add('overflow-hidden');
   bindPhotoUploader('corr', notify);
+  refreshIcons();
+}
+
+/* =========================================================================
+ * 7B. BORROWER CORRECTIVE RESPONSE MODAL (Student & Lecturer)
+ * ========================================================================= */
+
+export function openBorrowerCorrectiveModal(brokenId, notify) {
+  const row = getEnrichedBrokenInventory().find((b) => b.broken_id === brokenId);
+  if (!row) return;
+
+  const modal = document.getElementById('modal-action');
+  const content = document.getElementById('modal-action-content');
+  if (!modal || !content) return;
+
+  const isLost = String(row.issue_type || '').toLowerCase() === 'lost';
+  const actions = [
+    'Acknowledge & Discuss',
+    'Will Bring Physical Replacement',
+    'Will Pay Monetary Compensation',
+    'Dispute / Clarify Damage',
+  ];
+  const currentAction = actions.includes(row.borrower_action) ? row.borrower_action : actions[0];
+
+  content.innerHTML = `
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between">
+      <div>
+        <div class="flex items-center gap-2">
+          <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(row.broken_id)}</span>
+          <span class="text-[11px] font-extrabold px-2 py-0.5 rounded-full ${isLost ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900'}">
+            ${escapeHtml(row.issue_type)}
+          </span>
+        </div>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Respond / Add Note to Corrective Case</h3>
+      </div>
+      <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <form id="form-borrower-corrective" data-broken-id="${escapeHtml(row.broken_id)}" class="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+      <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+        <p class="font-extrabold text-slate-900">${escapeHtml(row.displayName)} (<span class="font-mono-code">${escapeHtml(row.item_id)}</span>)</p>
+        <p class="text-slate-600">TX ${escapeHtml(row.tx_id || '—')} · Open Qty: <strong class="font-mono-code">${escapeHtml(row.remaining_qty || row.qty)}</strong></p>
+        ${row.inspection_notes ? `<p class="text-slate-600 pt-0.5"><strong>Lab Inspection Note:</strong> ${escapeHtml(row.inspection_notes)}</p>` : ''}
+      </div>
+
+      <div>
+        <label for="borrcorr-action" class="block text-xs font-bold text-slate-700 mb-1">Proposed Action <span class="text-red-500">*</span></label>
+        <select id="borrcorr-action" name="borrower_action" required class="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#F97316]">
+          ${actions
+            .map((a) => `<option value="${escapeHtml(a)}" ${currentAction === a ? 'selected' : ''}>${escapeHtml(a)}</option>`)
+            .join('')}
+        </select>
+      </div>
+
+      <div>
+        <label for="borrcorr-note" class="block text-xs font-bold text-slate-700 mb-1">Your Note / Explanation <span class="text-red-500">*</span></label>
+        <textarea
+          id="borrcorr-note"
+          name="borrower_note"
+          rows="3"
+          required
+          placeholder="Explain what happened, propose a replacement date, or clarify any pre-existing damage…"
+          class="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+        >${escapeHtml(row.borrower_note)}</textarea>
+      </div>
+
+      ${renderPhotoUploaderHtml({
+        prefix: 'borrcorr',
+        label: 'Supporting Photo / Receipt',
+        required: false,
+        existingUrl: row.borrower_evidence_url || '',
+      })}
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+        <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs sm:text-sm font-bold text-slate-600 hover:bg-slate-50">Cancel</button>
+        <button type="submit" class="btn-rai-primary px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold">Submit Response</button>
+      </div>
+    </form>
+  `;
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  bindPhotoUploader('borrcorr', notify);
   refreshIcons();
 }
 
@@ -1134,7 +1267,7 @@ export function openStockEditorModal(itemId = null, notify) {
           <input type="checkbox" id="stock-requires-photo" name="requires_photo_proof" ${item.requires_photo_proof ? 'checked' : ''} class="mt-0.5 w-4 h-4 rounded border-orange-300 text-[#F97316] focus:ring-[#F97316]" />
           <span class="text-xs">
             <strong class="text-orange-950 block">Requires Handover Photo</strong>
-            <span class="text-[11px] text-orange-800">Enforces condition photo at Stage 3 pickup</span>
+            <span class="text-[11px] text-orange-800">Enforces condition photo at physical pickup</span>
           </span>
         </label>
       </div>

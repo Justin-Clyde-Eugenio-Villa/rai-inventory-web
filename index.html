@@ -65,7 +65,7 @@
   <!-- Custom Styles -->
   <link rel="stylesheet" href="css/styles.css" />
 
-  <!-- Third-party Zero-Build CDN Libraries -->
+  <!-- Third-party CDN Libraries -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
@@ -161,11 +161,11 @@
           <button
             type="button"
             data-tab="broken"
-            data-role-gate="approver"
+            data-role-gate="broken_access"
             class="hidden nav-tab-btn flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-xs lg:text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
           >
             <i data-lucide="wrench" class="w-4 h-4"></i>
-            <span>Broken</span>
+            <span id="nav-broken-label">Broken</span>
             <span
               id="nav-badge-broken"
               class="hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-red-100 text-red-700 border border-red-200"
@@ -258,8 +258,6 @@
     <div class="max-w-7xl mx-auto px-6 lg:px-8 flex items-center justify-between text-xs text-slate-500">
       <div class="flex items-center gap-2">
         <span class="font-semibold text-slate-700">KMITL Robotics &amp; AI International Program</span>
-        <span>·</span>
-        <span>Zero-Build Static SPA + Google Apps Script</span>
       </div>
       <div id="footer-sync-meta" class="font-mono-code text-[11px] text-slate-400">
         Syncing…
@@ -346,13 +344,13 @@
       <button
         type="button"
         data-tab="broken"
-        data-role-gate="approver"
+        data-role-gate="broken_access"
         class="hidden mobile-nav-btn relative flex-1 flex flex-col items-center justify-center gap-0.5 text-slate-500 min-w-0"
       >
         <span class="mobile-nav-pill px-2.5 py-1 rounded-full transition-colors">
           <i data-lucide="wrench" class="w-4 h-4"></i>
         </span>
-        <span class="text-[10px] font-semibold truncate">Broken</span>
+        <span id="mobile-broken-label" class="text-[10px] font-semibold truncate">Broken</span>
         <span
           id="mobile-badge-broken"
           class="hidden absolute top-1 right-2 min-w-[15px] h-4 px-1 flex items-center justify-center text-[9px] font-bold rounded-full bg-red-500 text-white"
@@ -769,9 +767,9 @@
           </p>
         </div>
 
-        <!-- Footer Security Note -->
+        <!-- Footer Brand Note -->
         <div class="pt-4 border-t border-slate-100 text-center text-[11px] text-slate-400">
-          Protected by Google Identity Services · Session stored in browser tab only
+          KMITL Robotics &amp; AI International Program
         </div>
       </div>
     </div>

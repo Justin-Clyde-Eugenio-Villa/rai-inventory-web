@@ -13,7 +13,16 @@
  */
 
 import { CONFIG, isAppsScriptConfigured } from './config.js';
-import { state, getTodayMidnight, toYmd, getDefaultDueDate } from './state.js';
+import {
+  state,
+  getTodayMidnight,
+  toYmd,
+  daysUntil,
+  getDefaultDueDate,
+  getDefaultPoolForRole,
+  getExpiryInfo,
+  isBrokenResolved,
+} from './state.js';
 
 export const ID_TOKEN_STORAGE_KEY = 'rai_id_token';
 
@@ -452,13 +461,103 @@ function buildPreviewSnapshot(actAsEmail) {
   const effective =
     db.users.find((u) => u.email.toLowerCase() === String(actAsEmail || '').toLowerCase()) ||
     db.users[0];
-  const isStud = effective.role === 'Student';
+  const role = effective.role;
+  const effEmail = effective.email.toLowerCase();
+  const isAdm = role === 'Admin';
+  const isSup = role === 'Supervisor';
+  const isStud = role === 'Student';
 
   const filteredInventory = isStud
     ? db.inventory
         .filter((i) => i.is_bulk || i.public_total_qty > 0 || i.public_available_qty > 0)
-        .map((i) => ({ ...i, reserved_total_qty: 0, reserved_available_qty: 0 }))
-    : structuredClone(db.inventory);
+        .map((i) => ({
+          ...i,
+          reserved_total_qty: 0,
+          reserved_available_qty: 0,
+          total_qty: i.public_total_qty,
+          available_qty: i.public_available_qty,
+        }))
+    : db.inventory.map((i) => ({
+        ...structuredClone(i),
+        total_qty: i.public_total_qty + i.reserved_total_qty,
+        available_qty: i.public_available_qty + i.reserved_available_qty,
+      }));
+
+  const normalizedAllLogs = db.borrow_logs.map((row) => {
+    const due = row.approved_due_date || row.requested_due_date || '';
+    const dLeft = daysUntil(due);
+    const isOverdue = row.status === 'Overdue' || (row.status === 'Active' && dLeft !== null && dLeft < 0);
+    const effectiveStatus = isOverdue && row.status === 'Active' ? 'Overdue' : row.status;
+    const isMine = String(row.borrower_email || '').toLowerCase() === effEmail;
+    return {
+      ...structuredClone(row),
+      effective_status: effectiveStatus,
+      is_overdue: isOverdue,
+      is_mine: isMine,
+    };
+  });
+
+  const filteredLogs = isAdm
+    ? normalizedAllLogs
+    : isSup
+      ? normalizedAllLogs.filter(
+          (l) =>
+            l.is_mine ||
+            l.effective_status === 'Pending Approval' ||
+            l.effective_status === 'Pending Advisor'
+        )
+      : normalizedAllLogs.filter((l) => l.is_mine);
+
+  const filteredBroken = isAdm
+    ? structuredClone(db.broken_inventory).map((b) => ({
+        ...b,
+        is_mine: String(b.borrower_email || '').toLowerCase() === effEmail,
+      }))
+    : structuredClone(
+        db.broken_inventory.filter(
+          (b) => String(b.borrower_email || '').toLowerCase() === effEmail
+        )
+      ).map((b) => ({ ...b, is_mine: true }));
+
+  const myLogs = filteredLogs.filter((l) => l.is_mine);
+  const kpiLoanScope = isAdm ? filteredLogs : myLogs;
+  const brokenOpen = filteredBroken.filter((b) => !isBrokenResolved(b)).length;
+  const expiringSoon = filteredInventory.filter((i) => {
+    const ex = getExpiryInfo(i);
+    return ex.state === 'expiring_7d' || ex.state === 'expiring_30d';
+  }).length;
+  const expiredItems = filteredInventory.filter((i) => getExpiryInfo(i).state === 'expired').length;
+
+  const kpis = {
+    total_items: filteredInventory.length,
+    pending_advisor: kpiLoanScope.filter((l) => l.effective_status === 'Pending Advisor').length,
+    pending_approval: (isAdm || isSup ? filteredLogs : myLogs).filter(
+      (l) => l.effective_status === 'Pending Approval'
+    ).length,
+    waiting_collection: kpiLoanScope.filter((l) => l.effective_status === 'Waiting for Collection').length,
+    active_loans: kpiLoanScope.filter((l) => l.effective_status === 'Active').length,
+    overdue_loans: kpiLoanScope.filter((l) => l.effective_status === 'Overdue').length,
+    returned_by_user: kpiLoanScope.filter((l) => l.effective_status === 'Returned by User').length,
+    pending_inspection: kpiLoanScope.filter((l) => l.effective_status === 'Pending Inspection').length,
+    broken_open: brokenOpen,
+    open_broken: brokenOpen,
+    my_loans_badge: myLogs.filter(
+      (l) => l.effective_status === 'Active' || l.effective_status === 'Overdue'
+    ).length,
+    approvals_badge:
+      isAdm || isSup
+        ? filteredLogs.filter((l) => l.effective_status === 'Pending Approval').length
+        : 0,
+    ops_badge: isAdm
+      ? filteredLogs.filter((l) =>
+          ['Pending Approval', 'Waiting for Collection', 'Returned by User', 'Pending Inspection'].includes(
+            l.effective_status
+          )
+        ).length
+      : 0,
+    expiring_soon: expiringSoon,
+    expired_items: expiredItems,
+  };
 
   return {
     ok: true,
@@ -467,9 +566,10 @@ function buildPreviewSnapshot(actAsEmail) {
     generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
     auth_user: db.users[0],
     effective_user: effective,
+    kpis,
     inventory: filteredInventory,
-    broken_inventory: isStud || effective.role === 'Lecturer' ? [] : structuredClone(db.broken_inventory),
-    borrow_logs: structuredClone(db.borrow_logs),
+    broken_inventory: filteredBroken,
+    borrow_logs: filteredLogs,
     users: structuredClone(db.users),
     corrective_logic: structuredClone(db.corrective_logic),
     public_config: { ...db.public_config },
@@ -509,6 +609,36 @@ async function handlePreviewPost(action, payload) {
       });
     });
     return { ok: true, batch_id: batchId, count: (payload.items || []).length };
+  }
+  if (action === 'submit_borrower_corrective_note') {
+    const row = db.broken_inventory.find((b) => b.broken_id === payload.broken_id);
+    if (row) {
+      row.borrower_action = payload.borrower_action || '';
+      row.borrower_note = payload.borrower_note || '';
+      row.borrower_updated_at = nowStr;
+      if (payload.evidence_url) row.borrower_evidence_url = payload.evidence_url;
+    }
+    return { ok: true, broken_id: payload.broken_id };
+  }
+  if (action === 'resolve_corrective') {
+    const row = db.broken_inventory.find((b) => b.broken_id === payload.broken_id);
+    if (row) {
+      row.resolution_action = payload.resolution_action;
+      row.compensation_type = payload.compensation_type;
+      row.repair_vendor = payload.repair_vendor || '';
+      row.compensation_amount = payload.compensation_amount || '';
+      row.resolution_notes = payload.resolution_notes || '';
+      row.resolved_date = nowStr;
+      row.resolved_at = nowStr;
+      row.is_resolved = true;
+      row.status =
+        payload.compensation_type === 'Monetary Compensation'
+          ? 'Written Off'
+          : payload.resolution_action === 'Repaired'
+            ? 'Repaired & Restored'
+            : 'Replaced & Restored';
+    }
+    return { ok: true, broken_id: payload.broken_id };
   }
   return { ok: true };
 }
@@ -593,11 +723,12 @@ export async function upsertInventoryItem(params) {
 }
 
 export async function submitCart({ items, advisor_email = '', user_notes = '' }) {
+  const defaultPool = getDefaultPoolForRole();
   const payload = {
     action: 'submit_cart',
     items: (items || []).map((i) => ({
       item_id: i.item_id,
-      pool_type: i.pool_type || 'Public',
+      pool_type: i.pool_type || defaultPool,
       qty: Number(i.qty || 1),
       due_date: i.due_date || getDefaultDueDate(),
       notes: String(i.notes || '').trim(),
@@ -616,7 +747,7 @@ export async function editRequest(params) {
     requested_qty: Number(params.requested_qty),
     requested_due_date: params.requested_due_date,
     user_notes: String(params.user_notes || '').trim(),
-    pool_type: params.pool_type || 'Public',
+    pool_type: params.pool_type || getDefaultPoolForRole(),
   };
   if (!isAppsScriptConfigured()) return handlePreviewPost('edit_request', payload);
   return apiPost(payload);
@@ -640,6 +771,7 @@ export async function reviewRequest(params) {
     approved_due_date: params.approved_due_date || undefined,
     approval_notes: String(params.approval_notes || '').trim(),
     assigned_units: String(params.assigned_units || '').trim(),
+    ...(params.override_advisor ? { override_advisor: true } : {}),
   };
   if (!isAppsScriptConfigured()) return handlePreviewPost('review_request', payload);
   return apiPost(payload);
@@ -726,6 +858,18 @@ export async function resolveCorrective(params) {
     evidence_url: String(params.evidence_url || '').trim(),
   };
   if (!isAppsScriptConfigured()) return handlePreviewPost('resolve_corrective', payload);
+  return apiPost(payload);
+}
+
+export async function submitBorrowerCorrectiveNote(params) {
+  const payload = {
+    action: 'submit_borrower_corrective_note',
+    broken_id: params.broken_id,
+    borrower_action: String(params.borrower_action || '').trim(),
+    borrower_note: String(params.borrower_note || '').trim(),
+    evidence_url: String(params.evidence_url || '').trim(),
+  };
+  if (!isAppsScriptConfigured()) return handlePreviewPost('submit_borrower_corrective_note', payload);
   return apiPost(payload);
 }
 
