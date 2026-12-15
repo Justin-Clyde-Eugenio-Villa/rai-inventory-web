@@ -14,7 +14,7 @@ export const ROLES = Object.freeze({
 });
 
 export const LOAN_STATUSES = Object.freeze([
-  'Pending Advisor',
+  'Pending Acknowledgement',
   'Pending Approval',
   'Waiting for Collection',
   'Active',
@@ -39,6 +39,7 @@ export const state = {
   generated_at: null,
   kpis: {
     total_items: 0,
+    pending_acknowledgement: 0,
     pending_advisor: 0,
     pending_approval: 0,
     waiting_collection: 0,
@@ -46,6 +47,8 @@ export const state = {
     overdue_loans: 0,
     returned_by_user: 0,
     pending_inspection: 0,
+    disputes_open: 0,
+    disputes_badge: 0,
     broken_open: 0,
     open_broken: 0,
     my_loans_badge: 0,
@@ -63,6 +66,17 @@ export const state = {
     allowed_email_domain: 'rai.edu',
     default_loan_days: 7,
     llm_enabled: false,
+    llm_provider: '',
+    show_item_ids: false,
+    can_resolve_disputes: false,
+    can_edit_stock_directly: false,
+    supervisor_stock_key_enabled: true,
+  },
+
+  // Real signed-in user LINE ID gate (never driven by demo personas)
+  lineIdGate: {
+    require_line_id: false,
+    needs_line_id: false,
   },
 
   // Runtime auth configuration (from Sheet Config tab via ?action=auth_config)
@@ -336,15 +350,51 @@ export function getDefaultPoolForRole() {
 }
 
 export function canViewBrokenInventory() {
-  return isAdmin();
+  return isAdmin() || isSupervisor();
+}
+
+export function canShowItemIds() {
+  return Boolean(state.public_config?.show_item_ids);
+}
+
+export function canResolveDisputes() {
+  return Boolean(state.public_config?.can_resolve_disputes);
+}
+
+export function canEditStockDirectly() {
+  return Boolean(state.public_config?.can_edit_stock_directly);
 }
 
 export function canManageStock() {
-  return isAdmin();
+  if (canEditStockDirectly() || isAdmin()) return true;
+  return isSupervisor() && state.public_config?.supervisor_stock_key_enabled !== false;
 }
 
 export function canOperateAdminQueues() {
-  return isAdmin();
+  return isAdmin() || isSupervisor();
+}
+
+export function canViewBorrowerProfiles() {
+  return isAdmin() || isSupervisor();
+}
+
+export function normalizeLoanStatusLabel(status) {
+  const s = String(status || '').trim();
+  if (!s) return 'Pending Approval';
+  if (s === 'Pending Advisor') return 'Pending Acknowledgement';
+  return s;
+}
+
+export function normalizeAcknowledgementStatus(status, hasRecipient = false) {
+  const s = String(status || '').trim();
+  if (!s) return hasRecipient ? 'Pending' : 'Not Required';
+  if (s === 'Approved') return 'Acknowledged';
+  return s;
+}
+
+export function isPendingAcknowledgement(loan) {
+  const st = normalizeLoanStatusLabel(loan?.effective_status || loan?.status);
+  return st === 'Pending Acknowledgement';
 }
 
 export function getUserIdField(user) {
@@ -534,6 +584,8 @@ function normalizeUserRecord(row) {
     email,
     full_name: String(row.full_name || row.name || email).trim(),
     student_or_staff_id: String(getUserIdField(row)).trim(),
+    line_id: String(row.line_id || '').trim(),
+    auto_registered: parseBool(row.auto_registered),
     role: String(row.role || ROLES.STUDENT).trim(),
     standing: String(row.standing || 'Good').trim(),
     picture: String(row.picture || '').trim(),
@@ -565,8 +617,19 @@ export function normalizeSnapshot(data) {
     const normAuth = normalizeUserRecord(data.auth_user);
     state.authUser = {
       ...normAuth,
+      line_id: normAuth.line_id || state.authUser?.line_id || '',
       picture: normAuth.picture || state.authUser?.picture || '',
     };
+  }
+
+  // Sync LINE ID requirement strictly from backend flags (computed on real auth_user)
+  if (data.require_line_id !== undefined) {
+    state.lineIdGate.require_line_id = parseBool(data.require_line_id);
+  } else if (data.public_config?.require_line_id !== undefined) {
+    state.lineIdGate.require_line_id = parseBool(data.public_config.require_line_id);
+  }
+  if (data.needs_line_id !== undefined) {
+    state.lineIdGate.needs_line_id = parseBool(data.needs_line_id);
   }
 
   if (data.effective_user && data.effective_user.email) {
@@ -686,16 +749,17 @@ export function normalizeSnapshot(data) {
     const dueDateStr = effectiveDue ? toYmd(parseDateOnly(effectiveDue)) || String(effectiveDue) : '';
     const advisorEmail = String(row.advisor_email || '').trim();
     const rawAdvisorStatus = String(row.advisor_status || '').trim();
-    const advisorStatus = rawAdvisorStatus || (advisorEmail ? 'Pending' : 'Not Required');
-    const rawStatus = String(row.status || 'Pending Approval').trim();
+    const advisorStatus = normalizeAcknowledgementStatus(rawAdvisorStatus, Boolean(advisorEmail));
+    const rawStatus = normalizeLoanStatusLabel(row.status || 'Pending Approval');
     const dLeft = daysUntil(dueDateStr);
     const isOverdue =
       row.is_overdue !== undefined && row.is_overdue !== '' && row.is_overdue !== null
         ? parseBool(row.is_overdue)
         : rawStatus === 'Overdue' || (rawStatus === 'Active' && dLeft !== null && dLeft < 0);
-    const effectiveStatus =
+    const effectiveStatus = normalizeLoanStatusLabel(
       String(row.effective_status || '').trim() ||
-      (isOverdue && rawStatus === 'Active' ? 'Overdue' : rawStatus);
+        (isOverdue && rawStatus === 'Active' ? 'Overdue' : rawStatus)
+    );
     const borrowerEmail = String(row.borrower_email || '').trim();
     const isMine =
       row.is_mine !== undefined && row.is_mine !== '' && row.is_mine !== null
@@ -803,18 +867,36 @@ export function normalizeSnapshot(data) {
     };
   });
 
-  // 5. Public config
+  // 5. Public config (v4 capabilities + LLM provider)
+  const rawPubCfg = data.public_config || {};
   const public_config = {
     allowed_email_domain: String(
-      data.public_config?.allowed_email_domain ??
+      rawPubCfg.allowed_email_domain ??
         state.authConfig.allowed_email_domain ??
         'rai.edu'
     ),
-    default_loan_days: parseNumber(data.public_config?.default_loan_days, 7),
-    llm_enabled: parseBool(data.public_config?.llm_enabled),
+    default_loan_days: parseNumber(rawPubCfg.default_loan_days, 7),
+    llm_enabled: parseBool(rawPubCfg.llm_enabled),
+    llm_provider: String(rawPubCfg.llm_provider || '').trim().toLowerCase(),
+    show_item_ids:
+      rawPubCfg.show_item_ids !== undefined
+        ? parseBool(rawPubCfg.show_item_ids)
+        : isEffApprover,
+    can_resolve_disputes:
+      rawPubCfg.can_resolve_disputes !== undefined
+        ? parseBool(rawPubCfg.can_resolve_disputes)
+        : isEffAdmin,
+    can_edit_stock_directly:
+      rawPubCfg.can_edit_stock_directly !== undefined
+        ? parseBool(rawPubCfg.can_edit_stock_directly)
+        : isEffAdmin,
+    supervisor_stock_key_enabled:
+      rawPubCfg.supervisor_stock_key_enabled !== undefined
+        ? parseBool(rawPubCfg.supervisor_stock_key_enabled)
+        : true,
   };
 
-  // 6. Role-Scoped KPIs & Exact Backend Badge Counts (uses effective_status + is_mine for fallbacks)
+  // 6. Role-Scoped KPIs & Exact Backend Badge Counts (v4: disputes_open, disputes_badge, pending_acknowledgement)
   const expiringSoonCount = inventory.filter((i) => {
     const ex = getExpiryInfo(i);
     return ex.state === 'expiring_7d' || ex.state === 'expiring_30d';
@@ -830,34 +912,44 @@ export function normalizeSnapshot(data) {
   const fallbackApprovalsBadge = isEffApprover
     ? borrow_logs.filter((l) => l.effective_status === 'Pending Approval').length
     : 0;
-  const fallbackOpsBadge = isEffAdmin
+  const fallbackOpsBadge = isEffApprover
     ? borrow_logs.filter((l) =>
         ['Pending Approval', 'Waiting for Collection', 'Returned by User', 'Pending Inspection'].includes(
           l.effective_status
         )
       ).length
     : 0;
-  const fallbackBrokenOpen = broken_inventory.filter((b) => !isBrokenResolved(b)).length;
+  const fallbackDisputesOpen = broken_inventory.filter((b) => !isBrokenResolved(b)).length;
 
   const rawKpis = data.kpis || {};
-  const brokenOpenVal = parseNumber(
-    rawKpis.broken_open ?? rawKpis.open_broken ?? rawKpis.open_broken_cases ?? rawKpis.pending_corrective,
-    fallbackBrokenOpen
+  const disputesOpenVal = parseNumber(
+    rawKpis.disputes_open ??
+      rawKpis.broken_open ??
+      rawKpis.open_broken ??
+      rawKpis.open_broken_cases ??
+      rawKpis.pending_corrective,
+    fallbackDisputesOpen
+  );
+  const disputesBadgeVal = parseNumber(
+    rawKpis.disputes_badge ?? rawKpis.disputes_open ?? rawKpis.broken_open,
+    disputesOpenVal
+  );
+  const pendingAckVal = parseNumber(
+    rawKpis.pending_acknowledgement ?? rawKpis.pending_advisor,
+    loanScope.filter((l) => l.effective_status === 'Pending Acknowledgement').length
   );
 
   const kpis = {
     total_items: parseNumber(rawKpis.total_items, inventory.length),
-    pending_advisor: parseNumber(
-      rawKpis.pending_advisor,
-      loanScope.filter((l) => l.effective_status === 'Pending Advisor').length
-    ),
+    pending_acknowledgement: pendingAckVal,
+    pending_advisor: pendingAckVal,
     pending_approval: parseNumber(
       rawKpis.pending_approval ?? rawKpis.pending_requests,
       approvalScope.filter((l) => l.effective_status === 'Pending Approval').length
     ),
     waiting_collection: parseNumber(
       rawKpis.waiting_collection,
-      loanScope.filter((l) => l.effective_status === 'Waiting for Collection').length
+      (isEffApprover ? borrow_logs : myLogs).filter((l) => l.effective_status === 'Waiting for Collection').length
     ),
     active_loans: parseNumber(
       isEffAdmin ? rawKpis.active_loans : (rawKpis.my_active_loans ?? rawKpis.active_loans),
@@ -869,14 +961,16 @@ export function normalizeSnapshot(data) {
     ),
     returned_by_user: parseNumber(
       rawKpis.returned_by_user,
-      loanScope.filter((l) => l.effective_status === 'Returned by User').length
+      (isEffApprover ? borrow_logs : myLogs).filter((l) => l.effective_status === 'Returned by User').length
     ),
     pending_inspection: parseNumber(
       rawKpis.pending_inspection,
-      loanScope.filter((l) => l.effective_status === 'Pending Inspection').length
+      (isEffApprover ? borrow_logs : myLogs).filter((l) => l.effective_status === 'Pending Inspection').length
     ),
-    broken_open: brokenOpenVal,
-    open_broken: brokenOpenVal,
+    disputes_open: disputesOpenVal,
+    disputes_badge: disputesBadgeVal,
+    broken_open: disputesOpenVal,
+    open_broken: disputesOpenVal,
     my_loans_badge: parseNumber(rawKpis.my_loans_badge, fallbackMyLoansBadge),
     approvals_badge: parseNumber(rawKpis.approvals_badge, fallbackApprovalsBadge),
     ops_badge: parseNumber(rawKpis.ops_badge, fallbackOpsBadge),
@@ -949,14 +1043,18 @@ export function getUserBrokenCases(user = getEffectiveUser()) {
 }
 
 /**
- * Determines whether the Broken / My Disputes tab should be shown in navigation:
- *  - Always true for Admin ("Broken")
- *  - True for Student, Lecturer, and Supervisor ("My Disputes") whenever they have
- *    any rows in broken_inventory or open disputes (even if standing === 'Good')
+ * Determines whether the Disputes tab should be shown in navigation:
+ *  - Always true for Admin & Supervisor
+ *  - True for Student & Lecturer whenever they have any rows in broken_inventory
+ *    or open disputes (even if standing === 'Good')
  */
 export function canAccessBrokenTab() {
-  if (isAdmin()) return true;
-  return state.broken_inventory.length > 0 || state.kpis.broken_open > 0;
+  if (isAdmin() || isSupervisor()) return true;
+  return (
+    state.broken_inventory.length > 0 ||
+    state.kpis.disputes_open > 0 ||
+    state.kpis.broken_open > 0
+  );
 }
 
 export function getMyLoans() {
@@ -964,21 +1062,21 @@ export function getMyLoans() {
 }
 
 export function isLoanEditable(loan) {
-  const st = loan?.effective_status || loan?.status;
-  return st === 'Pending Advisor' || st === 'Pending Approval';
+  const st = normalizeLoanStatusLabel(loan?.effective_status || loan?.status);
+  return st === 'Pending Acknowledgement' || st === 'Pending Approval';
 }
 
 export function isLoanCancellable(loan) {
-  const st = loan?.effective_status || loan?.status;
+  const st = normalizeLoanStatusLabel(loan?.effective_status || loan?.status);
   return (
-    st === 'Pending Advisor' ||
+    st === 'Pending Acknowledgement' ||
     st === 'Pending Approval' ||
     st === 'Waiting for Collection'
   );
 }
 
 export function isLoanUserReturnable(loan) {
-  const st = loan?.effective_status || loan?.status;
+  const st = normalizeLoanStatusLabel(loan?.effective_status || loan?.status);
   return st === 'Active' || st === 'Overdue';
 }
 
@@ -988,7 +1086,7 @@ export function getEnrichedLoans() {
     const borrower = getUserByEmail(loan.borrower_email);
     const reviewer = getUserByEmail(loan.reviewed_by);
     const daysLeft = daysUntil(loan.due_date);
-    const effStatus = loan.effective_status || loan.status;
+    const effStatus = normalizeLoanStatusLabel(loan.effective_status || loan.status);
 
     let dueState = 'normal';
     let dueLabel = loan.due_date ? formatDateShort(loan.due_date) : '—';
@@ -1001,7 +1099,7 @@ export function getEnrichedLoans() {
       dueLabel = effStatus;
     } else if (effStatus === 'Pending Corrective Action') {
       dueState = 'corrective';
-      dueLabel = 'In Corrective Action';
+      dueLabel = 'In Dispute / Corrective';
     } else if (effStatus === 'Returned by User' || effStatus === 'Pending Inspection') {
       dueState = 'inspection';
       dueLabel = effStatus;
@@ -1021,7 +1119,7 @@ export function getEnrichedLoans() {
     } else if (effStatus === 'Waiting for Collection') {
       dueState = 'collection';
       dueLabel = 'Ready for Pickup';
-    } else if (effStatus === 'Pending Advisor' || effStatus === 'Pending Approval') {
+    } else if (effStatus === 'Pending Acknowledgement' || effStatus === 'Pending Approval') {
       dueState = 'pending';
       dueLabel = loan.due_date ? `Req. due ${formatDateShort(loan.due_date)}` : effStatus;
     }
@@ -1067,11 +1165,12 @@ export function getActionableAlerts() {
   const alerts = [];
   const enrichedLoans = getEnrichedLoans();
   const admin = isAdmin();
-  const approver = canApproveRequests();
+  const staffOps = canOperateAdminQueues();
+  const showIds = canShowItemIds();
 
-  // Overdue loans (department-wide for Admin; personal is_mine === true for Supervisor/Lecturer/Student)
+  // Overdue loans (department-wide for Admin & Supervisor Ops; personal is_mine for Student/Lecturer)
   enrichedLoans
-    .filter((l) => l.effective_status === 'Overdue' && (admin || l.is_mine))
+    .filter((l) => l.effective_status === 'Overdue' && (staffOps || l.is_mine))
     .slice(0, 8)
     .forEach((loan) => {
       const poolSuffix = admin ? ` (${loan.pool_type})` : '';
@@ -1080,14 +1179,14 @@ export function getActionableAlerts() {
         category: 'Overdue Loan',
         title: `${loan.displayName} (${loan.tx_id})`,
         detail: `${loan.borrowerDisplayName} · Qty ${loan.qty}${poolSuffix} · ${loan.dueLabel}`,
-        actionLabel: admin ? 'View Overdue' : 'View Loan',
-        actionType: admin ? 'goto_ops_overdue' : 'goto_loan',
+        actionLabel: staffOps ? 'View Overdue' : 'View Loan',
+        actionType: staffOps ? 'goto_ops_overdue' : 'goto_loan',
         targetId: loan.tx_id,
       });
     });
 
-  // Admin: Return Confirmation, Inspection, and Handover queues
-  if (admin) {
+  // Admin & Supervisor: Return Confirmation, Inspection, Handover, and Approval queues
+  if (staffOps) {
     const returnedCount = enrichedLoans.filter((l) => l.effective_status === 'Returned by User').length;
     if (returnedCount > 0) {
       alerts.push({
@@ -1126,17 +1225,14 @@ export function getActionableAlerts() {
         targetId: '',
       });
     }
-  }
 
-  // Admin & Supervisor: Department Approval Queue
-  if (approver) {
     const pendingAppCount = enrichedLoans.filter((l) => l.effective_status === 'Pending Approval').length;
-    const pendingAdvCount = enrichedLoans.filter((l) => l.effective_status === 'Pending Advisor').length;
-    if (pendingAppCount > 0 || pendingAdvCount > 0) {
+    const pendingAckCount = enrichedLoans.filter((l) => l.effective_status === 'Pending Acknowledgement').length;
+    if (pendingAppCount > 0 || pendingAckCount > 0) {
       alerts.push({
         urgency: 'warning',
         category: 'Approval',
-        title: `${pendingAppCount} ready for approval${pendingAdvCount > 0 ? ` (${pendingAdvCount} pending advisor)` : ''}`,
+        title: `${pendingAppCount} ready to approve${pendingAckCount > 0 ? ` (${pendingAckCount} awaiting acknowledgement)` : ''}`,
         detail: 'Review batches selectively or approve/reject in bulk.',
         actionLabel: 'Open Approvals',
         actionType: 'goto_approvals',
@@ -1145,27 +1241,27 @@ export function getActionableAlerts() {
     }
   }
 
-  // Broken / Corrective Cases (Department-wide for Admin; personal disputes for Supervisor/Lecturer/Student)
-  const openBroken = getEnrichedBrokenInventory().filter((b) => !b.is_resolved);
-  if (admin && openBroken.length > 0) {
+  // Disputes (Department-wide for Admin & Supervisor; personal disputes for Student/Lecturer)
+  const openDisputes = getEnrichedBrokenInventory().filter((b) => !b.is_resolved);
+  if (staffOps && openDisputes.length > 0) {
     alerts.push({
       urgency: 'critical',
-      category: 'Corrective Session',
-      title: `${openBroken.length} open broken/lost case${openBroken.length > 1 ? 's' : ''} needing resolution`,
-      detail: openBroken
+      category: 'Disputes',
+      title: `${openDisputes.length} open dispute${openDisputes.length > 1 ? 's' : ''} needing resolution`,
+      detail: openDisputes
         .slice(0, 2)
         .map((b) => `${b.broken_id}: ${b.displayName} (${b.issue_type} ×${b.remaining_qty})`)
         .join(' · '),
-      actionLabel: 'Resolve Cases',
+      actionLabel: canResolveDisputes() ? 'Resolve Disputes' : 'View Disputes',
       actionType: 'goto_broken',
       targetId: '',
     });
-  } else if (!admin && openBroken.length > 0) {
+  } else if (!staffOps && openDisputes.length > 0) {
     alerts.push({
       urgency: 'critical',
-      category: 'My Disputes',
-      title: `${openBroken.length} open corrective case${openBroken.length > 1 ? 's' : ''} requiring your response or resolution`,
-      detail: openBroken
+      category: 'Disputes',
+      title: `${openDisputes.length} open dispute${openDisputes.length > 1 ? 's' : ''} requiring your response or resolution`,
+      detail: openDisputes
         .slice(0, 2)
         .map((b) => `${b.broken_id}: ${b.displayName} (${b.issue_type} ×${b.remaining_qty})`)
         .join(' · '),
@@ -1175,13 +1271,13 @@ export function getActionableAlerts() {
     });
   }
 
-  // Due Soon (24h) — department-wide for Admin; own loans only for Supervisor/Lecturer/Student
+  // Due Soon (24h) — department-wide for Admin/Supervisor Ops; own loans for Student/Lecturer
   enrichedLoans
     .filter(
       (l) =>
         l.effective_status === 'Active' &&
         (l.dueState === 'due_today' || l.dueState === 'due_tomorrow') &&
-        (admin || l.is_mine)
+        (staffOps || l.is_mine)
     )
     .slice(0, 5)
     .forEach((loan) => {
@@ -1190,13 +1286,13 @@ export function getActionableAlerts() {
         category: 'Due Soon (24h)',
         title: `${loan.displayName} (${loan.tx_id})`,
         detail: `${loan.borrowerDisplayName} · ${loan.dueLabel}`,
-        actionLabel: admin ? 'View Active' : 'View Loan',
-        actionType: admin ? 'goto_ops_active_only' : 'goto_loan',
+        actionLabel: staffOps ? 'View Active' : 'View Loan',
+        actionType: staffOps ? 'goto_ops_active_only' : 'goto_loan',
         targetId: loan.tx_id,
       });
     });
 
-  // Expiry warnings (cap to top urgent items so 886+ catalog stays concise)
+  // Expiry warnings (hide item_id for non-staff)
   const expiredItems = state.inventory.filter((i) => getExpiryInfo(i).state === 'expired');
   if (expiredItems.length > 0) {
     alerts.push({
@@ -1205,7 +1301,7 @@ export function getActionableAlerts() {
       title: `${expiredItems.length} expired item${expiredItems.length > 1 ? 's' : ''} flagged Do Not Issue`,
       detail: expiredItems
         .slice(0, 3)
-        .map((i) => `${i.name} (${i.item_id})`)
+        .map((i) => (showIds ? `${i.name} (${i.item_id})` : i.name))
         .join(' · '),
       actionLabel: 'View Expired',
       actionType: 'goto_inv_expired',

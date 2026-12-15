@@ -10,7 +10,7 @@
  * reporting, QR scanner, and RAI AI Assistant.
  */
 
-import { CONFIG, isAppsScriptConfigured } from './config.js';
+import { CONFIG, isAppsScriptConfigured } from './config.js?v=4.2';
 import {
   state,
   CATALOG_PAGE_SIZE,
@@ -25,6 +25,11 @@ import {
   isSupervisor,
   canApproveRequests,
   canSeePoolSplit,
+  canShowItemIds,
+  canResolveDisputes,
+  canEditStockDirectly,
+  canViewBorrowerProfiles,
+  isPendingAcknowledgement,
   getDefaultPoolForRole,
   canAccessBrokenTab,
   canManageStock,
@@ -44,11 +49,16 @@ import {
   getEnrichedBrokenInventory,
   getActionableAlerts,
   parseNumber,
-} from './state.js';
+} from './state.js?v=4.2';
 import {
   fetchAuthConfig,
   verifySession,
   fetchDashboard,
+  updateMyProfile,
+  verifyStockKey,
+  getStoredStockKey,
+  saveStoredStockKey,
+  clearStoredStockKey,
   upsertInventoryItem,
   submitCart,
   editRequest,
@@ -63,11 +73,12 @@ import {
   submitBorrowerCorrectiveNote,
   askLlm,
   setAuthErrorHandler,
-} from './api.js';
+} from './api.js?v=4.2';
 import {
   applyAuthConfig,
   saveIdToken,
   hasStoredIdToken,
+  saveCachedAuthUser,
   clearAuthSession,
   setAuthUserFromVerification,
   hydrateAuthUserFromSession,
@@ -78,20 +89,20 @@ import {
   signOut,
   getRoleBadgeClasses,
   getStandingBadgeClasses,
-} from './auth.js';
+} from './auth.js?v=4.2';
 import {
   renderDashboardCharts,
   renderCategoryStockChart,
   computeCategoryStockSummary,
   destroyAllCharts,
-} from './charts.js';
+} from './charts.js?v=4.2';
 import {
   openQrModal,
   closeQrModal,
   switchQrCamera,
   scanQrImageFile,
   parseQrItemId,
-} from './qr.js';
+} from './qr.js?v=4.2';
 import {
   getCart,
   addToCart,
@@ -105,8 +116,8 @@ import {
   closeCartDrawer,
   renderCartDrawer,
   isCartDrawerOpen,
-} from './cart.js';
-import { exportAdminWorkbookXlsx, exportDatasetCsv } from './export.js';
+} from './cart.js?v=4.2';
+import { exportAdminWorkbookXlsx, exportDatasetCsv } from './export.js?v=4.2';
 import {
   closeModal,
   openAddToCartModal,
@@ -119,7 +130,11 @@ import {
   openBorrowerCorrectiveModal,
   openStockEditorModal,
   openOtherCategoriesModal,
-} from './modals.js';
+  openLineIdModal,
+  openStockKeyModal,
+  openBorrowerProfileModal,
+  openItemDetailModal,
+} from './modals.js?v=4.2';
 
 /* =========================================================================
  * UI Helpers: Icons, Toasts, Badges, Formatting
@@ -208,8 +223,9 @@ function setButtonLoading(button, isLoading, loadingText = 'Processing…') {
 }
 
 function getStageStatusBadge(status) {
+  const normalized = status === 'Pending Advisor' ? 'Pending Acknowledgement' : status;
   const map = {
-    'Pending Advisor': 'bg-yellow-50 text-amber-900 border-yellow-300',
+    'Pending Acknowledgement': 'bg-yellow-50 text-amber-900 border-yellow-300',
     'Pending Approval': 'bg-amber-100 text-amber-950 border-amber-300',
     'Waiting for Collection': 'bg-sky-100 text-sky-900 border-sky-200',
     Active: 'bg-orange-100 text-orange-900 border-orange-200',
@@ -222,20 +238,59 @@ function getStageStatusBadge(status) {
     Rejected: 'bg-slate-200 text-slate-700 border-slate-300',
     Cancelled: 'bg-slate-100 text-slate-500 border-slate-200',
   };
-  const cls = map[status] || 'bg-slate-100 text-slate-700 border-slate-200';
-  return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${cls}">${escapeHtml(status)}</span>`;
+  const cls = map[normalized] || 'bg-slate-100 text-slate-700 border-slate-200';
+  return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${cls}">${escapeHtml(normalized)}</span>`;
 }
 
 function getAdvisorStatusBadge(status) {
-  const s = String(status || 'Not Required').trim();
-  const map = {
+  const raw = String(status || 'Not Required').trim();
+  const s = raw === 'Approved' ? 'Acknowledged' : raw;
+  const labelMap = {
+    Pending: 'Pending Acknowledgement',
+    Acknowledged: 'Acknowledged',
+    Notified: 'Notified',
+    Declined: 'Declined',
+    Rejected: 'Declined',
+    'Not Required': 'Not Required',
+  };
+  const styleMap = {
     Pending: 'bg-amber-100 text-amber-900 border-amber-300',
-    Approved: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Acknowledged: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Notified: 'bg-sky-100 text-sky-800 border-sky-200',
+    Declined: 'bg-red-100 text-red-800 border-red-200',
     Rejected: 'bg-red-100 text-red-800 border-red-200',
     'Not Required': 'bg-slate-100 text-slate-600 border-slate-200',
   };
-  const cls = map[s] || 'bg-slate-100 text-slate-600 border-slate-200';
-  return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${cls}">Advisor: ${escapeHtml(s)}</span>`;
+  const cls = styleMap[s] || 'bg-slate-100 text-slate-600 border-slate-200';
+  const label = labelMap[s] || s;
+  return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${cls}">${escapeHtml(label)}</span>`;
+}
+
+function renderBorrowerNameLink(name, email, { strong = true } = {}) {
+  const cleanName = String(name || email || '—').trim();
+  const cleanEmail = String(email || '').trim();
+  if (canViewBorrowerProfiles() && cleanEmail) {
+    return `<button type="button" data-open-borrower-profile="${escapeHtml(cleanEmail)}" class="${strong ? 'font-bold' : 'font-semibold'} text-slate-900 hover:text-[#EA580C] underline decoration-orange-300 decoration-dotted underline-offset-2 transition text-left" title="View borrower profile, LINE ID &amp; history">${escapeHtml(cleanName)}</button>`;
+  }
+  return strong ? `<strong>${escapeHtml(cleanName)}</strong>` : escapeHtml(cleanName);
+}
+
+function requestStockEditorAccess(itemId = null, { prefillItemId = '' } = {}) {
+  if (!canManageStock()) {
+    showToast('Your current role cannot edit inventory stock.', 'warning');
+    return;
+  }
+  if (canEditStockDirectly() || isAdmin()) {
+    openStockEditorModal(itemId, showToast, { prefillItemId });
+    return;
+  }
+  // Supervisor: check sessionStorage for previously verified stock key
+  const savedKey = getStoredStockKey();
+  if (savedKey) {
+    openStockEditorModal(itemId, showToast, { prefillItemId });
+    return;
+  }
+  openStockKeyModal({ itemId, prefillItemId });
 }
 
 function getPoolBadge(poolType) {
@@ -280,6 +335,48 @@ function previewSuffix() {
 let sessionExpiryInFlight = false;
 let demoMenuOpen = false;
 let exportMenuOpen = false;
+let pendingDeepLinkItemId = '';
+
+function captureInitialDeepLink() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const id = (params.get('item') || params.get('item_id') || '').trim();
+    if (id) pendingDeepLinkItemId = id;
+  } catch {
+    pendingDeepLinkItemId = '';
+  }
+}
+
+function maybeShowFirstLoginLineIdModal({ isDemoSwitch = false } = {}) {
+  if (isDemoSwitch) return false;
+  if (!state.authUser?.email) return false;
+  if (!state.lineIdGate.require_line_id || !state.lineIdGate.needs_line_id) return false;
+  openLineIdModal({ blocking: true, currentLineId: '' });
+  return true;
+}
+
+function consumePendingDeepLink() {
+  if (!pendingDeepLinkItemId) return;
+  const loginOpen = !document.getElementById('auth-login-overlay')?.classList.contains('hidden');
+  const lineIdOpen = !document.getElementById('modal-line-id')?.classList.contains('hidden');
+  if (loginOpen || lineIdOpen) return;
+
+  const targetId = pendingDeepLinkItemId;
+  pendingDeepLinkItemId = '';
+
+  // Clean up ?item= / ?item_id= from address bar so page reload doesn't re-open the modal
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('item');
+    url.searchParams.delete('item_id');
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, document.title, clean);
+  } catch {
+    // Ignore history restrictions
+  }
+
+  openItemDetailModal(targetId);
+}
 
 function setLoginError(message = '') {
   const box = document.getElementById('login-error-box');
@@ -379,6 +476,9 @@ async function handleGoogleCredential(credential) {
 
     hideLoginOverlay();
     showToast(`Signed in as ${verifiedUser.full_name || verifiedUser.email}`, 'success', 3500);
+    if (!maybeShowFirstLoginLineIdModal({ isDemoSwitch: false })) {
+      consumePendingDeepLink();
+    }
   } catch (err) {
     clearAuthSession();
     disableGoogleAutoSelect();
@@ -399,6 +499,7 @@ function handleSessionExpired() {
     closeModal('modal-borrow');
     closeModal('modal-action');
     closeModal('modal-lightbox');
+    closeModal('modal-line-id', { force: true });
     closeQrModal();
     closeAiDrawer();
     closeCartDrawer();
@@ -421,6 +522,7 @@ function handleSignOut() {
   closeModal('modal-borrow');
   closeModal('modal-action');
   closeModal('modal-lightbox');
+  closeModal('modal-line-id', { force: true });
   closeQrModal();
   closeAiDrawer();
   closeCartDrawer();
@@ -452,12 +554,18 @@ async function bootstrapApp() {
 
       hydrateAuthUserFromSession();
       hideLoginOverlay();
-      await loadDashboard({ refresh: false });
+      const loaded = await loadDashboard({ refresh: false });
+      if (loaded && !maybeShowFirstLoginLineIdModal({ isDemoSwitch: false })) {
+        consumePendingDeepLink();
+      }
       return;
     }
 
     hideLoginOverlay();
-    await loadDashboard({ refresh: false });
+    const loaded = await loadDashboard({ refresh: false });
+    if (loaded && !maybeShowFirstLoginLineIdModal({ isDemoSwitch: false })) {
+      consumePendingDeepLink();
+    }
   } catch (err) {
     state.isLoading = false;
     state.apiOnline = false;
@@ -616,6 +724,7 @@ function renderFooterSync() {
 function renderNavState() {
   const admin = isAdmin();
   const approver = canApproveRequests();
+  const opsAccess = canOperateAdminQueues();
   const brokenAccess = canAccessBrokenTab();
   const k = state.kpis;
 
@@ -625,19 +734,21 @@ function renderNavState() {
     const allowed =
       gate === 'admin'
         ? admin
-        : gate === 'approver'
-          ? approver
-          : gate === 'broken_access'
-            ? brokenAccess
-            : true;
+        : gate === 'ops'
+          ? opsAccess
+          : gate === 'approver'
+            ? approver
+            : gate === 'broken_access'
+              ? brokenAccess
+              : true;
     btn.classList.toggle('hidden', !allowed);
   });
 
-  // Contextual tab label: Admin sees "Broken", Student / Lecturer / Supervisor see "My Disputes"
+  // Unified v4 tab label: Disputes
   const navBrokenLabel = document.getElementById('nav-broken-label');
   const mobileBrokenLabel = document.getElementById('mobile-broken-label');
-  if (navBrokenLabel) navBrokenLabel.textContent = admin ? 'Broken' : 'My Disputes';
-  if (mobileBrokenLabel) mobileBrokenLabel.textContent = admin ? 'Broken' : 'Disputes';
+  if (navBrokenLabel) navBrokenLabel.textContent = 'Disputes';
+  if (mobileBrokenLabel) mobileBrokenLabel.textContent = 'Disputes';
 
   // Active tab highlight
   document.querySelectorAll('[data-tab]').forEach((btn) => {
@@ -647,8 +758,10 @@ function renderNavState() {
   // Exact backend notification badges (automatically hidden when 0)
   const myLoansBadge = parseNumber(k.my_loans_badge, 0);
   const approvalsBadge = approver ? parseNumber(k.approvals_badge, 0) : 0;
-  const opsBadge = admin ? parseNumber(k.ops_badge, 0) : 0;
-  const brokenBadge = brokenAccess ? parseNumber(k.broken_open, 0) : 0;
+  const opsBadge = opsAccess ? parseNumber(k.ops_badge, 0) : 0;
+  const disputesBadge = brokenAccess
+    ? parseNumber(k.disputes_badge ?? k.disputes_open ?? k.broken_open, 0)
+    : 0;
 
   updateBadge('nav-badge-loans', myLoansBadge);
   updateBadge('mobile-badge-loans', myLoansBadge);
@@ -656,8 +769,8 @@ function renderNavState() {
   updateBadge('mobile-badge-approvals', approvalsBadge);
   updateBadge('nav-badge-operations', opsBadge);
   updateBadge('mobile-badge-operations', opsBadge);
-  updateBadge('nav-badge-broken', brokenBadge);
-  updateBadge('mobile-badge-broken', brokenBadge);
+  updateBadge('nav-badge-broken', disputesBadge);
+  updateBadge('mobile-badge-broken', disputesBadge);
 }
 
 function updateBadge(id, count) {
@@ -675,7 +788,7 @@ function updateBadge(id, count) {
  * Header Account Controls (Runtime demo_mode + Google Auth Badge & Sign Out)
  * ========================================================================= */
 
-function renderGoogleAccountChip(authUser, { compact = false } = {}) {
+function renderGoogleAccountChip(authUser, { compact = false, withChevron = false } = {}) {
   if (!authUser) return '';
   const pic = sanitizeUrl(authUser.picture || '');
   const displayName = authUser.full_name || authUser.email;
@@ -726,23 +839,36 @@ function renderGoogleAccountChip(authUser, { compact = false } = {}) {
           ${escapeHtml(authUser.role || 'Student')} · ${escapeHtml(authUser.standing || 'Good')}
         </span>
       </div>
+      ${withChevron ? `<i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>` : ''}
     </div>
   `;
 }
 
-function renderSignOutButton() {
+function renderGoogleSessionMenuFooter(authUser) {
+  if (!authUser) return '';
+  const showSignOut = state.authConfig.require_auth || Boolean(state.authUser);
   return `
-    <button
-      type="button"
-      id="btn-google-signout"
-      data-action="google-signout"
-      class="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 text-xs font-bold transition-colors shrink-0"
-      title="Sign out of Google account"
-      aria-label="Sign out"
-    >
-      <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
-      <span class="hidden xl:inline">Sign Out</span>
-    </button>
+    <div class="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+      <div class="min-w-0">
+        <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Google Session</div>
+        <div class="text-[11px] font-mono-code text-slate-700 truncate">${escapeHtml(authUser.email)}</div>
+        <div class="text-[10px] text-slate-500 mt-0.5">
+          LINE ID: <strong class="font-mono-code text-slate-700">${escapeHtml(authUser.line_id || 'Not set')}</strong>
+        </div>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button type="button" data-action="edit-line-id" class="px-2 py-1 rounded-lg border border-orange-200 bg-white text-[11px] font-bold text-[#EA580C] hover:bg-orange-50">
+          LINE ID
+        </button>
+        ${
+          showSignOut
+            ? `<button type="button" data-action="google-signout" class="px-2.5 py-1 rounded-lg border border-red-200 bg-white text-[11px] font-bold text-red-600 hover:bg-red-50">
+          Sign Out
+        </button>`
+            : ''
+        }
+      </div>
+    </div>
   `;
 }
 
@@ -756,10 +882,28 @@ function renderAuthHeader() {
 
   if (!demo_mode) {
     if (effUser) {
+      const sessionUser = authUser || effUser;
       slot.innerHTML = `
         <div class="flex items-center gap-1.5 sm:gap-2 pl-1.5 border-l border-slate-200">
-          ${renderGoogleAccountChip(effUser, { compact: false })}
-          ${require_auth || authUser ? renderSignOutButton() : ''}
+          <div class="relative">
+            <button
+              type="button"
+              id="btn-demo-switcher"
+              class="rounded-xl hover:opacity-95 transition focus:outline-none"
+              aria-expanded="${demoMenuOpen ? 'true' : 'false'}"
+              aria-haspopup="menu"
+              title="Account &amp; Google Session"
+            >
+              ${renderGoogleAccountChip(effUser, { compact: false, withChevron: true })}
+            </button>
+            <div
+              id="demo-switcher-menu"
+              class="${demoMenuOpen ? '' : 'hidden'} absolute right-0 mt-2 w-80 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-orange-100 overflow-hidden z-50"
+              role="menu"
+            >
+              ${renderGoogleSessionMenuFooter(sessionUser)}
+            </div>
+          </div>
         </div>
       `;
     } else if (require_auth) {
@@ -856,30 +1000,15 @@ function renderAuthHeader() {
             }
           </div>
 
-          ${
-            authUser
-              ? `
-                <div class="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
-                  <div class="min-w-0">
-                    <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Google Session</div>
-                    <div class="text-[11px] font-mono-code text-slate-700 truncate">${escapeHtml(authUser.email)}</div>
-                  </div>
-                  <button type="button" data-action="google-signout" class="px-2.5 py-1 rounded-lg border border-red-200 bg-white text-[11px] font-bold text-red-600 hover:bg-red-50 shrink-0">
-                    Sign Out
-                  </button>
-                </div>
-              `
-              : ''
-          }
+          ${renderGoogleSessionMenuFooter(authUser)}
         </div>
       </div>
 
       ${
         authUser
           ? `
-            <div class="flex items-center gap-1.5 pl-1.5 border-l border-slate-200">
+            <div class="hidden lg:flex items-center pl-1.5 border-l border-slate-200">
               ${renderGoogleAccountChip(authUser, { compact: true })}
-              ${renderSignOutButton()}
             </div>
           `
           : ''
@@ -1057,14 +1186,14 @@ function renderDashboardView(container) {
         nav: k.pending_inspection > 0 ? 'operations:inspection' : 'operations:returns',
       },
       {
-        label: 'Open Broken / Corrective',
-        value: k.broken_open,
-        icon: 'wrench',
+        label: 'Open Disputes',
+        value: k.disputes_open,
+        icon: 'shield-alert',
         accent:
-          k.broken_open > 0
+          k.disputes_open > 0
             ? 'text-violet-700 bg-violet-50 border-violet-200'
             : 'text-slate-500 bg-slate-50 border-slate-200',
-        ring: k.broken_open > 0 ? 'border-violet-200 bg-violet-50/30' : '',
+        ring: k.disputes_open > 0 ? 'border-violet-200 bg-violet-50/30' : '',
         nav: 'broken:open',
       },
       {
@@ -1114,11 +1243,11 @@ function renderDashboardView(container) {
         nav: 'loans:active_overdue:Overdue',
       },
       {
-        label: 'My Open Disputes',
-        value: k.broken_open,
-        icon: 'alert-triangle',
-        accent: k.broken_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
-        ring: k.broken_open > 0 ? 'border-red-200 bg-red-50/30' : '',
+        label: 'Open Disputes',
+        value: k.disputes_open,
+        icon: 'shield-alert',
+        accent: k.disputes_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.disputes_open > 0 ? 'border-red-200 bg-red-50/30' : '',
         nav: 'broken:open',
       },
       {
@@ -1132,7 +1261,7 @@ function renderDashboardView(container) {
     ];
   } else {
     // Lecturer & Student: personal KPIs scoped strictly to tx.is_mine === true
-    const myPendingTotal = k.pending_approval + k.pending_advisor;
+    const myPendingTotal = k.pending_approval + k.pending_acknowledgement;
     kpiCards = [
       {
         label: 'Usable SKUs',
@@ -1167,11 +1296,11 @@ function renderDashboardView(container) {
         nav: 'loans:pending',
       },
       {
-        label: 'My Open Disputes',
-        value: k.broken_open,
-        icon: 'alert-triangle',
-        accent: k.broken_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
-        ring: k.broken_open > 0 ? 'border-red-200 bg-red-50/30' : '',
+        label: 'Open Disputes',
+        value: k.disputes_open,
+        icon: 'shield-alert',
+        accent: k.disputes_open > 0 ? 'text-red-600 bg-red-50 border-red-200' : 'text-slate-500 bg-slate-50 border-slate-200',
+        ring: k.disputes_open > 0 ? 'border-red-200 bg-red-50/30' : '',
         nav: 'broken:open',
       },
       {
@@ -1214,9 +1343,9 @@ function renderDashboardView(container) {
           <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
             ${
               admin
-                ? 'Full lab operations, Public/Reserved stock control, handover & inspection queues, corrective sessions, and Excel reporting.'
+                ? 'Full lab operations, Public/Reserved stock control, handover & inspection queues, dispute resolution, and Excel reporting.'
                 : supervisor
-                  ? 'Supervisor approval console (selective & bulk), lab equipment catalog browsing, and personal loan tracking.'
+                  ? 'Full Operations console (approvals, handover, returns, inspection), Dispute visibility, and key-authorized stock entry.'
                   : 'Browse available lab equipment, build multi-item request carts, and track your active loans.'
             }
           </p>
@@ -1251,7 +1380,7 @@ function renderDashboardView(container) {
                       </button>
                       <button type="button" data-export="csv-broken" class="w-full text-left px-3 py-2 rounded-xl hover:bg-orange-50 text-xs font-semibold text-slate-700 flex items-center gap-2">
                         <i data-lucide="file-text" class="w-4 h-4 text-violet-600"></i>
-                        <span>Broken Inventory (.csv)</span>
+                        <span>Disputes (.csv)</span>
                       </button>
                       <button type="button" data-export="csv-borrow_logs" class="w-full text-left px-3 py-2 rounded-xl hover:bg-orange-50 text-xs font-semibold text-slate-700 flex items-center gap-2">
                         <i data-lucide="file-text" class="w-4 h-4 text-[#D97706]"></i>
@@ -1483,7 +1612,9 @@ function getFilteredInventory() {
 
 function renderInventoryView(container) {
   const showPoolSplit = canSeePoolSplit();
-  const admin = canManageStock();
+  const showIds = canShowItemIds();
+  const admin = isAdmin();
+  const canStock = canManageStock();
   const categories = Array.from(new Set(state.inventory.map((i) => i.category).filter(Boolean))).sort();
   const locations = Array.from(new Set(state.inventory.map((i) => i.location).filter(Boolean))).sort();
 
@@ -1511,6 +1642,10 @@ function renderInventoryView(container) {
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <span id="inventory-result-count" class="text-xs font-mono-code font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-600"></span>
+            <button type="button" data-action="open-qr" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-xs font-bold text-[#EA580C]">
+              <i data-lucide="qr-code" class="w-3.5 h-3.5"></i>
+              <span>Scan QR</span>
+            </button>
             ${
               admin
                 ? `
@@ -1518,9 +1653,15 @@ function renderInventoryView(container) {
                     <i data-lucide="download" class="w-3.5 h-3.5"></i>
                     <span>CSV</span>
                   </button>
+                `
+                : ''
+            }
+            ${
+              canStock
+                ? `
                   <button type="button" data-open-stock-editor="" class="btn-rai-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold">
                     <i data-lucide="plus" class="w-4 h-4"></i>
-                    <span>Add Item</span>
+                    <span>+ New Item Entry</span>
                   </button>
                 `
                 : ''
@@ -1536,7 +1677,7 @@ function renderInventoryView(container) {
               type="search"
               id="inventory-search-input"
               value="${escapeHtml(state.inventoryFilters.search)}"
-              placeholder="Search name, ID, brand, room, or shelf…"
+              placeholder="${showIds ? 'Search name, ID, brand, room, or shelf…' : 'Search name, brand, category, room, or shelf…'}"
               class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]"
             />
           </div>
@@ -1714,7 +1855,8 @@ function renderInventoryGrid() {
 
 function renderInventoryCard(item) {
   const showPoolSplit = canSeePoolSplit();
-  const admin = canManageStock();
+  const showIds = canShowItemIds();
+  const canStock = canManageStock();
   const expiry = getExpiryInfo(item);
   const stock = getStockStatus(item, showPoolSplit);
   const counts = getVisibleStockCounts(item, showPoolSplit);
@@ -1748,7 +1890,7 @@ function renderInventoryCard(item) {
           ${
             thumbUrl
               ? `
-                <button type="button" data-lightbox-src="${escapeHtml(thumbUrl)}" data-lightbox-orig="${escapeHtml(originalUrl || thumbUrl)}" data-lightbox-caption="${escapeHtml(`${item.item_id} — ${item.name}`)}" class="w-full h-full block group">
+                <button type="button" data-lightbox-src="${escapeHtml(thumbUrl)}" data-lightbox-orig="${escapeHtml(originalUrl || thumbUrl)}" data-lightbox-caption="${escapeHtml(showIds ? `${item.item_id} — ${item.name}` : item.name)}" class="w-full h-full block group">
                   <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.name)}" loading="lazy" data-img-fallback="No preview" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
                 </button>
               `
@@ -1759,9 +1901,13 @@ function renderInventoryCard(item) {
               `
           }
 
-          <!-- Top-Left ID + BULK Badges -->
+          <!-- Top-Left ID (Staff Only) + BULK Badges -->
           <div class="absolute top-2 left-2 flex flex-wrap items-center gap-1">
-            <span class="font-mono-code text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-900/85 text-white">${escapeHtml(item.item_id)}</span>
+            ${
+              showIds
+                ? `<span class="font-mono-code text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-900/85 text-white">${escapeHtml(item.item_id)}</span>`
+                : ''
+            }
             ${
               item.is_bulk
                 ? `<span class="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#F59E0B] text-white shadow-sm">
@@ -1771,7 +1917,7 @@ function renderInventoryCard(item) {
             }
           </div>
 
-          <!-- Top-Right Admin Edit + Photo Proof -->
+          <!-- Top-Right Edit Stock (Admin & Supervisor) + Photo Proof -->
           <div class="absolute top-2 right-2 flex items-center gap-1">
             ${
               item.requires_photo_proof
@@ -1781,8 +1927,8 @@ function renderInventoryCard(item) {
                 : ''
             }
             ${
-              admin
-                ? `<button type="button" data-open-stock-editor="${escapeHtml(item.item_id)}" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-white/95 hover:bg-orange-50 text-slate-700 hover:text-[#EA580C] border border-slate-200 shadow-sm transition" title="Edit Stock &amp; Pool Split">
+              canStock
+                ? `<button type="button" data-open-stock-editor="${escapeHtml(item.item_id)}" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-white/95 hover:bg-orange-50 text-slate-700 hover:text-[#EA580C] border border-slate-200 shadow-sm transition" title="Edit Stock">
                     <i data-lucide="pencil" class="w-3 h-3"></i>
                     <span>Edit</span>
                   </button>`
@@ -1798,7 +1944,11 @@ function renderInventoryCard(item) {
               <span class="truncate">${escapeHtml(item.category)}</span>
               ${item.brand ? `<span class="text-slate-400 truncate">${escapeHtml(item.brand)}</span>` : ''}
             </div>
-            <h3 class="text-sm font-extrabold text-slate-900 leading-snug mt-0.5 line-clamp-2">${escapeHtml(item.name)}</h3>
+            <h3 class="text-sm font-extrabold text-slate-900 leading-snug mt-0.5 line-clamp-2">
+              <button type="button" data-open-item-detail="${escapeHtml(item.item_id)}" class="text-left hover:text-[#EA580C] transition">
+                ${escapeHtml(item.name)}
+              </button>
+            </h3>
           </div>
 
           <!-- Location & Status Badges -->
@@ -1916,14 +2066,14 @@ function renderInventoryCard(item) {
 function categorizeMyLoanSection(loan) {
   const s = loan.effective_status || loan.status;
   if (s === 'Active' || s === 'Overdue') return 'active_overdue';
-  if (s === 'Pending Advisor' || s === 'Pending Approval') return 'pending';
+  if (s === 'Pending Acknowledgement' || s === 'Pending Advisor' || s === 'Pending Approval') return 'pending';
   if (s === 'Waiting for Collection') return 'pickup';
   if (s === 'Returned by User' || s === 'Pending Inspection' || s === 'Pending Corrective Action') return 'returning';
   return 'history';
 }
 
 function renderMyLoansView(container) {
-  const admin = isAdmin();
+  const staff = canViewBorrowerProfiles();
   // Strictly scoped to current effective user's own rows (tx.is_mine === true)
   const myLoans = getMyLoans().sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
 
@@ -1933,7 +2083,7 @@ function renderMyLoansView(container) {
   const returningRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'returning');
   const historyRows = myLoans.filter((l) => categorizeMyLoanSection(l) === 'history');
 
-  const myBrokenCases = !admin ? getEnrichedBrokenInventory() : [];
+  const myBrokenCases = !staff ? getEnrichedBrokenInventory() : [];
   const myOpenBroken = myBrokenCases.filter((b) => !b.is_resolved);
 
   const section = state.loansFilters.section || 'active_overdue';
@@ -1971,12 +2121,12 @@ function renderMyLoansView(container) {
                     <i data-lucide="alert-triangle" class="w-4 h-4"></i>
                   </div>
                   <div>
-                    <h2 class="text-sm font-extrabold text-slate-900">My Disputes / Corrective Cases</h2>
+                    <h2 class="text-sm font-extrabold text-slate-900">Disputes</h2>
                     <p class="text-[11px] text-slate-600">
                       ${
                         myOpenBroken.length > 0
-                          ? `You have ${myOpenBroken.length} open case${myOpenBroken.length > 1 ? 's' : ''} requiring response or resolution.`
-                          : 'All of your corrective cases have been resolved.'
+                          ? `You have ${myOpenBroken.length} open dispute${myOpenBroken.length > 1 ? 's' : ''} requiring response or resolution.`
+                          : 'All of your disputes have been resolved.'
                       }
                     </p>
                   </div>
@@ -2160,6 +2310,7 @@ function renderMyLoansList() {
     return;
   }
 
+  const showIds = canShowItemIds();
   listEl.innerHTML = `
     ${subFilterBar}
     <div class="divide-y divide-slate-100">
@@ -2183,7 +2334,7 @@ function renderMyLoansList() {
 
                 <div class="flex flex-wrap items-baseline gap-x-2">
                   <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)}</h3>
-                  <span class="font-mono-code text-xs text-slate-500">${escapeHtml(loan.item_id)}</span>
+                  ${showIds ? `<span class="font-mono-code text-xs text-slate-500">${escapeHtml(loan.item_id)}</span>` : ''}
                   <span class="text-xs font-bold text-[#EA580C]">
                     × ${escapeHtml(loan.qty)}
                     ${qtyAdjusted ? `<span class="text-[11px] font-medium text-amber-700">(requested ${escapeHtml(loan.requested_qty)})</span>` : ''}
@@ -2303,10 +2454,10 @@ function renderBulkApprovalBar(selectedCount) {
   `;
 }
 
-function formatApprovalSummaryText(readyCount, advisorCount, batchCount) {
+function formatApprovalSummaryText(readyCount, ackCount, batchCount) {
   const parts = [`${readyCount} ready to approve`];
-  if (advisorCount > 0) {
-    parts.push(`${advisorCount} awaiting advisor`);
+  if (ackCount > 0) {
+    parts.push(`${ackCount} awaiting acknowledgement`);
   }
   parts.push(`${batchCount} ${batchCount === 1 ? 'batch' : 'batches'}`);
   return parts.join(' · ');
@@ -2314,14 +2465,17 @@ function formatApprovalSummaryText(readyCount, advisorCount, batchCount) {
 
 function renderApprovalsView(container) {
   const pendingLoans = getEnrichedLoans().filter(
-    (l) => l.effective_status === 'Pending Approval' || l.effective_status === 'Pending Advisor'
+    (l) => l.effective_status === 'Pending Approval' || isPendingAcknowledgement(l)
   );
 
   const q = state.approvalsFilters.search.trim().toLowerCase();
   const advFilter = state.approvalsFilters.advisorFilter;
 
   const filtered = pendingLoans.filter((l) => {
-    if (advFilter !== 'all' && l.advisor_status !== advFilter) return false;
+    if (advFilter !== 'all') {
+      const ack = l.advisor_status === 'Approved' ? 'Acknowledged' : l.advisor_status;
+      if (ack !== advFilter) return false;
+    }
     if (q) {
       const hay = `${l.tx_id} ${l.batch_id} ${l.item_id} ${l.displayName} ${l.borrowerDisplayName} ${l.borrower_email}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -2338,9 +2492,9 @@ function renderApprovalsView(container) {
   });
 
   const readyCount = filtered.filter((l) => (l.effective_status || l.status) === 'Pending Approval').length;
-  const advisorCount = filtered.filter((l) => (l.effective_status || l.status) === 'Pending Advisor').length;
+  const ackCount = filtered.filter((l) => isPendingAcknowledgement(l)).length;
   const batchCount = batches.size;
-  const summaryText = formatApprovalSummaryText(readyCount, advisorCount, batchCount);
+  const summaryText = formatApprovalSummaryText(readyCount, ackCount, batchCount);
   const selectedCount = state.approvalsFilters.selectedTxIds.length;
 
   container.innerHTML = `
@@ -2362,7 +2516,7 @@ function renderApprovalsView(container) {
           </span>
         </div>
 
-        <!-- Search & Advisor Filter -->
+        <!-- Search & Acknowledgement Filter -->
         <div class="flex flex-col md:flex-row gap-2.5">
           <div class="relative flex-1">
             <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
@@ -2375,10 +2529,11 @@ function renderApprovalsView(container) {
             />
           </div>
           <select id="approvals-advisor-filter" class="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#F97316]">
-            <option value="all" ${advFilter === 'all' ? 'selected' : ''}>All Advisor States</option>
-            <option value="Approved" ${advFilter === 'Approved' ? 'selected' : ''}>Advisor: Approved</option>
-            <option value="Not Required" ${advFilter === 'Not Required' ? 'selected' : ''}>Advisor: Not Required</option>
-            <option value="Pending" ${advFilter === 'Pending' ? 'selected' : ''}>Advisor: Pending</option>
+            <option value="all" ${advFilter === 'all' ? 'selected' : ''}>All Acknowledgement States</option>
+            <option value="Acknowledged" ${advFilter === 'Acknowledged' ? 'selected' : ''}>Acknowledged</option>
+            <option value="Notified" ${advFilter === 'Notified' ? 'selected' : ''}>Notified</option>
+            <option value="Not Required" ${advFilter === 'Not Required' ? 'selected' : ''}>Not Required</option>
+            <option value="Pending" ${advFilter === 'Pending' ? 'selected' : ''}>Pending Acknowledgement</option>
           </select>
         </div>
 
@@ -2416,7 +2571,7 @@ function renderApprovalBatchCard(batchId, rows) {
         <div class="flex flex-wrap items-center gap-2.5">
           <label
             class="inline-flex items-center gap-2 ${batchHasSelectable ? 'cursor-pointer' : 'cursor-not-allowed'}"
-            ${!batchHasSelectable ? 'title="Waiting for advisor email confirmation — cannot bulk-select"' : ''}
+            ${!batchHasSelectable ? 'title="Waiting for lecturer acknowledgement — cannot bulk-select"' : ''}
           >
             <input
               type="checkbox"
@@ -2427,7 +2582,7 @@ function renderApprovalBatchCard(batchId, rows) {
             />
             <span class="font-mono-code text-xs font-extrabold text-slate-900">${escapeHtml(batchId)}</span>
           </label>
-          <span class="text-xs font-bold text-slate-700">${escapeHtml(first.borrowerDisplayName)}</span>
+          <span class="text-xs">${renderBorrowerNameLink(first.borrowerDisplayName, first.borrower_email)}</span>
           <span class="text-[11px] font-mono-code text-slate-500">${escapeHtml(first.borrower_email)}</span>
           ${getAdvisorStatusBadge(first.advisor_status)}
           ${first.advisor_email ? `<span class="text-[11px] text-slate-500 font-mono-code">(${escapeHtml(first.advisor_email)})</span>` : ''}
@@ -2440,9 +2595,9 @@ function renderApprovalBatchCard(batchId, rows) {
         ${rows
           .map((loan) => {
             const effStatus = loan.effective_status || loan.status;
-            const isPendingAdvisor = effStatus === 'Pending Advisor';
-            const supervisorLocked = isPendingAdvisor && !admin;
-            const checked = !isPendingAdvisor && state.approvalsFilters.selectedTxIds.includes(loan.tx_id);
+            const isPendingAck = isPendingAcknowledgement(loan);
+            const supervisorLocked = isPendingAck && !admin;
+            const checked = !isPendingAck && state.approvalsFilters.selectedTxIds.includes(loan.tx_id);
             const item = loan.item;
             const availDisplay = item?.is_bulk
               ? 'BULK'
@@ -2453,14 +2608,14 @@ function renderApprovalBatchCard(batchId, rows) {
                 : `${item ? getVisibleStockCounts(item, false).available_qty : '?'}`;
 
             const inputDisabledAttr = supervisorLocked
-              ? 'disabled title="Waiting for advisor email confirmation"'
+              ? 'disabled title="Waiting for lecturer acknowledgement"'
               : '';
             const inputStateCls = supervisorLocked
               ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
               : 'bg-white';
 
             return `
-              <div class="p-4 sm:px-5 space-y-3 ${checked ? 'bg-orange-50/40' : isPendingAdvisor ? 'bg-amber-50/20' : ''}" data-approval-row="${escapeHtml(loan.tx_id)}">
+              <div class="p-4 sm:px-5 space-y-3 ${checked ? 'bg-orange-50/40' : isPendingAck ? 'bg-amber-50/20' : ''}" data-approval-row="${escapeHtml(loan.tx_id)}">
                 <div class="flex flex-wrap items-start justify-between gap-2">
                   <div class="flex items-start gap-2.5 min-w-0">
                     <input
@@ -2468,7 +2623,7 @@ function renderApprovalBatchCard(batchId, rows) {
                       data-approval-check="${escapeHtml(loan.tx_id)}"
                       data-batch-id="${escapeHtml(batchId)}"
                       ${checked ? 'checked' : ''}
-                      ${isPendingAdvisor ? 'disabled title="Pending Advisor items cannot be bulk-selected"' : ''}
+                      ${isPendingAck ? 'disabled title="Pending Acknowledgement items cannot be bulk-selected"' : ''}
                       class="mt-1 w-4 h-4 rounded border-slate-300 text-[#F97316] focus:ring-[#F97316] disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                     <div class="min-w-0">
@@ -2483,9 +2638,9 @@ function renderApprovalBatchCard(batchId, rows) {
                       ${loan.user_notes ? `<p class="text-xs text-slate-500 italic mt-0.5">User note: "${escapeHtml(loan.user_notes)}"</p>` : ''}
                       ${
                         supervisorLocked
-                          ? `<p class="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mt-1.5" title="Waiting for advisor email confirmation">
+                          ? `<p class="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mt-1.5" title="Waiting for lecturer acknowledgement">
                               <i data-lucide="clock" class="w-3.5 h-3.5 text-amber-600 shrink-0"></i>
-                              <span>Waiting for advisor email confirmation</span>
+                              <span>Waiting for lecturer acknowledgement</span>
                             </p>`
                           : ''
                       }
@@ -2546,7 +2701,7 @@ function renderApprovalBatchCard(batchId, rows) {
                           <button
                             type="button"
                             disabled
-                            title="Waiting for advisor email confirmation"
+                            title="Waiting for lecturer acknowledgement"
                             class="flex-1 py-1.5 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-400 text-xs font-bold cursor-not-allowed"
                           >
                             Approve
@@ -2554,20 +2709,20 @@ function renderApprovalBatchCard(batchId, rows) {
                           <button
                             type="button"
                             disabled
-                            title="Waiting for advisor email confirmation"
+                            title="Waiting for lecturer acknowledgement"
                             class="py-1.5 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-400 text-xs font-bold cursor-not-allowed"
                           >
                             Reject
                           </button>
                         `
-                        : isPendingAdvisor
+                        : isPendingAck
                           ? `
                             <button
                               type="button"
                               data-review-tx="${escapeHtml(loan.tx_id)}"
                               data-review-decision="approve"
                               data-override-advisor="1"
-                              title="Advisor has not confirmed yet — Admin override"
+                              title="Lecturer has not acknowledged yet — Admin override"
                               class="flex-1 py-1.5 px-2.5 rounded-lg border-2 border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-extrabold transition"
                             >
                               Override &amp; Approve
@@ -2577,7 +2732,7 @@ function renderApprovalBatchCard(batchId, rows) {
                               data-review-tx="${escapeHtml(loan.tx_id)}"
                               data-review-decision="reject"
                               data-override-advisor="1"
-                              title="Reject before advisor confirmation"
+                              title="Reject before lecturer acknowledgement"
                               class="py-1.5 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold"
                             >
                               Reject
@@ -2628,9 +2783,10 @@ function getOpsFilteredLoans() {
 }
 
 function renderOperationsView(container) {
+  const admin = isAdmin();
   const allLoans = getEnrichedLoans();
   const approvalCount = allLoans.filter(
-    (l) => l.effective_status === 'Pending Approval' || l.effective_status === 'Pending Advisor'
+    (l) => l.effective_status === 'Pending Approval' || isPendingAcknowledgement(l)
   ).length;
   const handoverCount = allLoans.filter((l) => l.effective_status === 'Waiting for Collection').length;
   const returnsCount = allLoans.filter((l) => l.effective_status === 'Returned by User').length;
@@ -2659,14 +2815,20 @@ function renderOperationsView(container) {
       <section class="bg-white rounded-2xl border border-orange-100/90 p-4 sm:p-5 shadow-sm space-y-4">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">Admin Operations</span>
+            <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">
+              ${admin ? 'Admin Operations' : 'Supervisor Operations'}
+            </span>
             <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Operations &amp; Transactions Console</h1>
             <p class="text-xs sm:text-sm text-slate-500">Review approvals, confirm handovers and user returns, reclaim overdue loans, and run physical inspections.</p>
           </div>
-          <button type="button" data-export="csv-borrow_logs" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:border-orange-300 text-xs font-bold text-slate-700 self-start">
-            <i data-lucide="download" class="w-4 h-4"></i>
-            <span>Export Borrow Logs (.csv)</span>
-          </button>
+          ${
+            admin
+              ? `<button type="button" data-export="csv-borrow_logs" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:border-orange-300 text-xs font-bold text-slate-700 self-start">
+                  <i data-lucide="download" class="w-4 h-4"></i>
+                  <span>Export Borrow Logs (.csv)</span>
+                </button>`
+              : ''
+          }
         </div>
 
         <!-- Search across all Operations sections -->
@@ -2720,7 +2882,7 @@ function renderOperationsSubtabContent() {
   const sub = state.operationsFilters.subtab || 'all';
 
   const pendingApprovalRows = loans.filter((l) => l.effective_status === 'Pending Approval');
-  const pendingAdvisorRows = loans.filter((l) => l.effective_status === 'Pending Advisor');
+  const pendingAckRows = loans.filter((l) => isPendingAcknowledgement(l));
   const handoverRows = loans.filter((l) => l.effective_status === 'Waiting for Collection');
   const userReturnedRows = loans.filter((l) => l.effective_status === 'Returned by User');
   const inspectionRows = loans.filter((l) => l.effective_status === 'Pending Inspection');
@@ -2735,7 +2897,7 @@ function renderOperationsSubtabContent() {
     .sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
 
   if (sub === 'approval') {
-    body.innerHTML = renderOpsApprovalSection([...pendingApprovalRows, ...pendingAdvisorRows], {
+    body.innerHTML = renderOpsApprovalSection([...pendingApprovalRows, ...pendingAckRows], {
       showEmpty: true,
       showSummary: true,
     });
@@ -2753,7 +2915,7 @@ function renderOperationsSubtabContent() {
     // DEFAULT: All Transactions — 8 clearly divided sections ordered by urgency
     body.innerHTML = renderOpsAllTransactionsSections({
       pendingApprovalRows,
-      pendingAdvisorRows,
+      pendingAckRows,
       handoverRows,
       userReturnedRows,
       inspectionRows,
@@ -2797,8 +2959,8 @@ function renderOpsApprovalSection(rows, { showEmpty = false, showSummary = false
   });
 
   const readyCount = rows.filter((l) => (l.effective_status || l.status) === 'Pending Approval').length;
-  const advisorCount = rows.filter((l) => (l.effective_status || l.status) === 'Pending Advisor').length;
-  const summaryText = formatApprovalSummaryText(readyCount, advisorCount, batches.size);
+  const ackCount = rows.filter((l) => isPendingAcknowledgement(l)).length;
+  const summaryText = formatApprovalSummaryText(readyCount, ackCount, batches.size);
 
   return `
     <div class="p-4 space-y-4 bg-slate-50/50 ${showSummary ? 'rounded-2xl border border-slate-200 bg-white' : ''}">
@@ -2826,7 +2988,7 @@ function renderOpsApprovalSection(rows, { showEmpty = false, showSummary = false
 
 function renderOpsAllTransactionsSections({
   pendingApprovalRows,
-  pendingAdvisorRows,
+  pendingAckRows,
   handoverRows,
   userReturnedRows,
   inspectionRows,
@@ -2849,20 +3011,22 @@ function renderOpsAllTransactionsSections({
         contentHtml: renderOpsApprovalSection(pendingApprovalRows),
       })}
 
-      <!-- 2. Pending Advisor Confirmation -->
+      <!-- 2. Pending Acknowledgement -->
       ${renderOpsSectionShell({
-        title: '2. Pending Advisor Confirmation',
-        subtitle: 'Waiting for project advisor email confirmation (Admins may Override & Approve or Reject with confirmation)',
-        count: pendingAdvisorRows.length,
-        badgeCls: pendingAdvisorRows.length > 0 ? 'bg-yellow-100 text-amber-900 border-yellow-300' : 'bg-slate-100 text-slate-500 border-slate-200',
+        title: '2. Pending Acknowledgement',
+        subtitle: isAdmin()
+          ? 'Waiting for lecturer email acknowledgement (Admins may Override & Approve or Reject with confirmation)'
+          : 'Waiting for lecturer email acknowledgement before approval',
+        count: pendingAckRows.length,
+        badgeCls: pendingAckRows.length > 0 ? 'bg-yellow-100 text-amber-900 border-yellow-300' : 'bg-slate-100 text-slate-500 border-slate-200',
         borderCls: 'border-slate-200',
         headerBg: 'bg-yellow-50/60',
         contentHtml:
-          pendingAdvisorRows.length === 0
-            ? `<div class="p-6 text-center text-xs text-slate-400">No requests waiting on advisor confirmation.</div>`
+          pendingAckRows.length === 0
+            ? `<div class="p-6 text-center text-xs text-slate-400">No requests waiting on lecturer acknowledgement.</div>`
             : `<div class="p-4 space-y-3 bg-slate-50/40">
                 ${Array.from(
-                  pendingAdvisorRows.reduce((map, l) => {
+                  pendingAckRows.reduce((map, l) => {
                     const bid = l.batch_id || l.tx_id;
                     if (!map.has(bid)) map.set(bid, []);
                     map.get(bid).push(l);
@@ -2923,7 +3087,7 @@ function renderOpsAllTransactionsSections({
       <!-- 7. Pending Corrective Action -->
       ${renderOpsSectionShell({
         title: '7. Pending Corrective Action',
-        subtitle: 'Damaged or lost items linked to open Broken Inventory cases',
+        subtitle: 'Damaged or lost items linked to open Disputes',
         count: correctiveRows.length,
         badgeCls: correctiveRows.length > 0 ? 'bg-violet-100 text-violet-900 border-violet-200' : 'bg-slate-100 text-slate-500 border-slate-200',
         borderCls: correctiveRows.length > 0 ? 'border-violet-200' : 'border-slate-200',
@@ -2974,7 +3138,7 @@ function renderHandoverQueue(rows, { embedded = false } = {}) {
           </div>
           <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} <span class="text-[#EA580C]">× ${escapeHtml(loan.qty)}</span></h3>
           <p class="text-xs text-slate-600">
-            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
+            Borrower: ${renderBorrowerNameLink(loan.borrowerDisplayName, loan.borrower_email)} · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
             ${loan.assigned_units ? ` · Units: <span class="font-mono-code font-bold">${escapeHtml(loan.assigned_units)}</span>` : ''}
           </p>
         </div>
@@ -3020,7 +3184,7 @@ function renderUserReturnedQueue(rows, { embedded = false } = {}) {
               </div>
               <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
               <p class="text-xs text-slate-600">
-                <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong class="text-teal-800">${escapeHtml(loan.return_location || '—')}</strong>
+                ${renderBorrowerNameLink(loan.borrowerDisplayName, loan.borrower_email)} · Location: <strong class="text-teal-800">${escapeHtml(loan.return_location || '—')}</strong>
               </p>
               ${loan.return_user_note ? `<p class="text-xs text-slate-500 italic">"${escapeHtml(loan.return_user_note)}"</p>` : ''}
             </div>
@@ -3101,7 +3265,7 @@ function renderActiveOverdueQueue(rows, { embedded = false } = {}) {
           </div>
           <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
           <p class="text-xs text-slate-600">
-            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
+            Borrower: ${renderBorrowerNameLink(loan.borrowerDisplayName, loan.borrower_email)} · Due <strong>${escapeHtml(formatDateShort(loan.due_date))}</strong>
             ${loan.assigned_units ? ` · Units: <span class="font-mono-code">${escapeHtml(loan.assigned_units)}</span>` : ''}
           </p>
         </div>
@@ -3139,7 +3303,7 @@ function renderInspectionQueue(rows, { embedded = false } = {}) {
           </div>
           <h3 class="text-sm sm:text-base font-extrabold text-slate-900">${escapeHtml(loan.displayName)} · Approved Qty: <span class="font-mono-code text-indigo-700">${escapeHtml(loan.qty)}</span></h3>
           <p class="text-xs text-slate-600">
-            Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong> · Location: <strong>${escapeHtml(loan.return_location || '—')}</strong>
+            Borrower: ${renderBorrowerNameLink(loan.borrowerDisplayName, loan.borrower_email)} · Location: <strong>${escapeHtml(loan.return_location || '—')}</strong>
           </p>
           ${renderLoanPhotoButtons(loan)}
         </div>
@@ -3179,20 +3343,22 @@ function renderPendingCorrectiveLoansList(rows) {
                   ${linkedBroken ? `<span class="font-mono-code text-[10px] font-bold px-2 py-0.5 rounded bg-violet-100 text-violet-900 border border-violet-200">${escapeHtml(linkedBroken.broken_id)} · ${escapeHtml(linkedBroken.issue_type)}</span>` : ''}
                 </div>
                 <h3 class="text-sm font-extrabold text-slate-900">${escapeHtml(loan.displayName)} × ${escapeHtml(loan.qty)}</h3>
-                <p class="text-xs text-slate-600">Borrower: <strong>${escapeHtml(loan.borrowerDisplayName)}</strong>${loan.inspection_notes ? ` · ${escapeHtml(loan.inspection_notes)}` : ''}</p>
+                <p class="text-xs text-slate-600">Borrower: ${renderBorrowerNameLink(loan.borrowerDisplayName, loan.borrower_email)}${loan.inspection_notes ? ` · ${escapeHtml(loan.inspection_notes)}` : ''}</p>
                 ${linkedBroken?.borrower_action ? `<p class="text-xs text-sky-800"><strong>Borrower Reply:</strong> ${escapeHtml(linkedBroken.borrower_action)}${linkedBroken.borrower_note ? ` — "${escapeHtml(linkedBroken.borrower_note)}"` : ''}</p>` : ''}
               </div>
               <div class="flex flex-wrap items-center gap-2 shrink-0">
                 ${
-                  linkedBroken
+                  linkedBroken && canResolveDisputes()
                     ? `<button type="button" data-open-resolve-corrective="${escapeHtml(linkedBroken.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold">
                         <i data-lucide="gavel" class="w-3.5 h-3.5"></i>
                         <span>Resolve</span>
                       </button>`
-                    : ''
+                    : linkedBroken && isSupervisor()
+                      ? `<span class="px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-600">Admin resolution required</span>`
+                      : ''
                 }
                 <button type="button" data-goto-broken="open" class="px-3 py-2 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-xs font-bold text-violet-900">
-                  Open Broken Tab
+                  Open Disputes
                 </button>
               </div>
             </div>
@@ -3221,7 +3387,7 @@ function renderCompletedTransactionsList(rows, { embedded = false } = {}) {
             ${getStageStatusBadge(l.effective_status)}
             ${getPoolBadge(l.pool_type)}
           </div>
-          <p class="font-bold text-slate-900">${escapeHtml(l.displayName)} × ${escapeHtml(l.qty)} — <span class="font-normal text-slate-600">${escapeHtml(l.borrowerDisplayName)}</span></p>
+          <p class="font-bold text-slate-900">${escapeHtml(l.displayName)} × ${escapeHtml(l.qty)} — <span class="font-normal text-slate-600">${renderBorrowerNameLink(l.borrowerDisplayName, l.borrower_email, { strong: false })}</span></p>
           <p class="text-[11px] text-slate-500">Due: ${escapeHtml(formatDateShort(l.due_date))} · Logged: ${escapeHtml(formatDateTime(l.created_at))}</p>
         </div>
         ${renderLoanPhotoButtons(l)}
@@ -3236,16 +3402,18 @@ function renderCompletedTransactionsList(rows, { embedded = false } = {}) {
 }
 
 /* =========================================================================
- * VIEW 6: BROKEN INVENTORY / MY DISPUTES & CORRECTIVE SESSIONS
- *  - Admin: Department-wide cases + Resolve button on Needs Resolution + borrower notes
- *  - Student / Lecturer / Supervisor: Role-scoped own disputes (matching kpis.broken_open) + Respond / Add Note
+ * VIEW 6: DISPUTES (Needs Resolution / Resolved)
+ *  - Admin: All Disputes + Resolve action (`public_config.can_resolve_disputes`)
+ *  - Supervisor: View all Disputes (created during inspection) + read-only "Admin resolution required"
+ *  - Student & Lecturer: Own Disputes + Respond / Add Note
  * ========================================================================= */
 
 function renderBrokenView(container) {
   const admin = isAdmin();
+  const supervisor = isSupervisor();
+  const canResolve = canResolveDisputes();
   const me = getEffectiveUser();
 
-  // Backend already scopes broken_inventory per role (all for Admin; own rows for Student/Lecturer/Supervisor)
   const allScopedRows = getEnrichedBrokenInventory();
   const needsResolutionCount = allScopedRows.filter((b) => !b.is_resolved).length;
   const resolvedCount = allScopedRows.filter((b) => b.is_resolved).length;
@@ -3273,17 +3441,18 @@ function renderBrokenView(container) {
           <div>
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-900">
-                Corrective Sessions
+                Disputes
               </span>
+              ${supervisor && !canResolve ? `<span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">Admin resolution required</span>` : ''}
             </div>
-            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">
-              ${admin ? 'Broken Inventory &amp; Corrective Cases' : 'My Disputes / Corrective Cases'}
-            </h1>
+            <h1 class="text-xl font-extrabold tracking-tight text-slate-900 mt-1">Disputes</h1>
             <p class="text-xs sm:text-sm text-slate-500">
               ${
-                admin
-                  ? 'Review borrower responses and resolve damaged or lost equipment using Restock or Write-Off outcomes.'
-                  : 'View your open and resolved equipment cases. Respond or add a clarifying note on open cases for lab Admin review.'
+                canResolve
+                  ? 'Review borrower responses and resolve damaged or lost equipment disputes using Restock or Write-Off outcomes.'
+                  : supervisor
+                    ? 'Review all lab disputes and borrower responses. Final resolution is restricted to Admins.'
+                    : 'View your open and resolved disputes. Respond or add a clarifying note on open cases for lab Admin review.'
               }
             </p>
           </div>
@@ -3300,7 +3469,7 @@ function renderBrokenView(container) {
         <div class="flex flex-col md:flex-row gap-2.5">
           <div class="relative flex-1">
             <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-            <input type="search" id="broken-search-input" value="${escapeHtml(search)}" placeholder="Search Broken ID, TX ID, item, borrower, or notes…" class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]" />
+            <input type="search" id="broken-search-input" value="${escapeHtml(search)}" placeholder="Search Dispute ID, TX ID, item, borrower, or notes…" class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#F97316]" />
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
             ${[
@@ -3331,26 +3500,28 @@ function renderBrokenView(container) {
       ${
         filtered.length === 0
           ? `<div class="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs text-slate-500">
-              ${status === 'open' ? 'No cases currently needing resolution.' : status === 'resolved' ? 'No resolved cases found.' : 'No corrective cases match your filter.'}
+              ${status === 'open' ? 'No disputes currently needing resolution.' : status === 'resolved' ? 'No resolved disputes found.' : 'No disputes match your filter.'}
             </div>`
           : `<div class="space-y-3">
-              ${filtered.map((b) => renderBrokenCard(b, { admin, myEmail: me?.email?.toLowerCase() || '' })).join('')}
+              ${filtered.map((b) => renderBrokenCard(b, { canResolve, supervisor, myEmail: me?.email?.toLowerCase() || '' })).join('')}
             </div>`
       }
     </div>
   `;
 }
 
-function renderBrokenCard(b, { admin, myEmail }) {
+function renderBrokenCard(b, { canResolve, supervisor, myEmail }) {
   const isLost = String(b.issue_type || '').toLowerCase() === 'lost';
   const isResolved = Boolean(b.is_resolved);
+  const showIds = canShowItemIds();
   const photoSafe = sanitizeUrl(b.damage_photo_url || b.evidence_url);
   const thumb = getDisplayImageUrl(photoSafe, 500);
   const borrowerPhotoSafe = sanitizeUrl(b.borrower_evidence_url || '');
+  const borrowerEmail = b.borrower_email || b.loan?.borrower_email || '';
   const isOwnCase =
     b.is_mine === true ||
-    (Boolean(myEmail) && (!b.borrower_email || b.borrower_email.toLowerCase() === myEmail));
-  const canBorrowerRespond = !isResolved && !admin && isOwnCase;
+    (Boolean(myEmail) && (!borrowerEmail || borrowerEmail.toLowerCase() === myEmail));
+  const canBorrowerRespond = !isResolved && !canResolve && !supervisor && isOwnCase;
   const hasBorrowerResponse = Boolean(b.borrower_action || b.borrower_note);
 
   return `
@@ -3362,7 +3533,7 @@ function renderBrokenCard(b, { admin, myEmail }) {
                 <img src="${escapeHtml(thumb)}" alt="Evidence photo" class="w-16 h-16 rounded-xl object-cover border border-slate-200" />
               </button>`
             : `<div class="w-12 h-12 rounded-xl flex items-center justify-center shrink-0 ${isLost ? 'bg-red-50 text-red-600 border border-red-200' : 'bg-amber-50 text-[#D97706] border border-amber-200'}">
-                <i data-lucide="${isLost ? 'help-circle' : 'wrench'}" class="w-5 h-5"></i>
+                <i data-lucide="${isLost ? 'help-circle' : 'shield-alert'}" class="w-5 h-5"></i>
               </div>`
         }
 
@@ -3380,12 +3551,12 @@ function renderBrokenCard(b, { admin, myEmail }) {
 
           <h3 class="text-sm sm:text-base font-extrabold text-slate-900">
             ${escapeHtml(b.displayName)}
-            <span class="font-mono-code text-xs font-normal text-slate-500">(${escapeHtml(b.item_id)})</span>
+            ${showIds ? `<span class="font-mono-code text-xs font-normal text-slate-500">(${escapeHtml(b.item_id)})</span>` : ''}
             <span class="text-xs font-extrabold text-[#EA580C] ml-1">Qty: ${escapeHtml(isResolved ? b.qty : b.remaining_qty)}</span>
           </h3>
 
           <p class="text-xs text-slate-600">
-            TX <span class="font-mono-code font-semibold">${escapeHtml(b.tx_id || '—')}</span> · Borrower: <strong>${escapeHtml(b.borrowerDisplayName)}</strong> · Reported ${escapeHtml(formatDateTime(b.reported_at))}
+            TX <span class="font-mono-code font-semibold">${escapeHtml(b.tx_id || '—')}</span> · Borrower: ${renderBorrowerNameLink(b.borrowerDisplayName, borrowerEmail)} · Reported ${escapeHtml(formatDateTime(b.reported_at))}
           </p>
 
           ${b.inspection_notes ? `<p class="text-xs text-slate-600 bg-slate-50 border border-slate-100 rounded-lg px-3 py-1.5"><strong>Lab Inspection:</strong> ${escapeHtml(b.inspection_notes)}</p>` : ''}
@@ -3433,7 +3604,7 @@ function renderBrokenCard(b, { admin, myEmail }) {
         </div>
       </div>
 
-      <!-- Actions (Resolved rows show read-only badge, NO Resolve/Respond button) -->
+      <!-- Actions (Resolved rows show read-only badge; Resolve is Admin-only via can_resolve_disputes) -->
       <div class="flex flex-wrap items-center gap-2 self-start lg:self-center shrink-0">
         ${
           isResolved
@@ -3441,17 +3612,22 @@ function renderBrokenCard(b, { admin, myEmail }) {
                 <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
                 <span>Resolved</span>
               </span>`
-            : admin
+            : canResolve
               ? `<button type="button" data-open-resolve-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold">
                   <i data-lucide="gavel" class="w-4 h-4"></i>
                   <span>Resolve</span>
                 </button>`
-              : canBorrowerRespond
-                ? `<button type="button" data-open-borrower-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold">
-                    <i data-lucide="message-square-plus" class="w-4 h-4"></i>
-                    <span>${hasBorrowerResponse ? 'Update Response' : 'Respond / Add Note'}</span>
-                  </button>`
-                : ''
+              : supervisor
+                ? `<span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-xs font-bold text-slate-600">
+                    <i data-lucide="lock" class="w-3.5 h-3.5"></i>
+                    <span>Admin resolution required</span>
+                  </span>`
+                : canBorrowerRespond
+                  ? `<button type="button" data-open-borrower-corrective="${escapeHtml(b.broken_id)}" class="btn-rai-primary inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold">
+                      <i data-lucide="message-square-plus" class="w-4 h-4"></i>
+                      <span>${hasBorrowerResponse ? 'Update Response' : 'Respond / Add Note'}</span>
+                    </button>`
+                  : ''
         }
       </div>
     </article>
@@ -3487,21 +3663,16 @@ function closeAiDrawer() {
 
 function renderAiDrawerStatus() {
   const isOffline = !state.public_config.llm_enabled || state.ai.offlineDetected;
+
   const pill = document.getElementById('ai-status-pill');
   const banner = document.getElementById('ai-offline-banner');
-  const headerDot = document.getElementById('header-ai-dot');
 
   if (pill) {
     pill.innerHTML = isOffline
-      ? `<span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-800"><span class="w-2 h-2 rounded-full bg-[#F59E0B]"></span>Offline · Local LLM Not Connected</span>`
-      : `<span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700"><span class="w-2 h-2 rounded-full bg-emerald-500 animate-soft-pulse"></span>Connected · Local RAI LLM</span>`;
+      ? `<span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-800"><span class="w-2 h-2 rounded-full bg-[#F59E0B]"></span>Offline · AI Not Connected</span>`
+      : `<span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700"><span class="w-2 h-2 rounded-full bg-emerald-500 animate-soft-pulse"></span>Online</span>`;
   }
   if (banner) banner.classList.toggle('hidden', !isOffline);
-  if (headerDot) {
-    headerDot.className = isOffline
-      ? 'w-2 h-2 rounded-full bg-amber-200 ring-2 ring-white/50'
-      : 'w-2 h-2 rounded-full bg-emerald-300 ring-2 ring-white/70 animate-soft-pulse';
-  }
 }
 
 function renderAiMessages() {
@@ -3612,18 +3783,7 @@ function openLightbox(displaySrc, originalHref, caption) {
 function handleQrDecodedItem(rawCode) {
   const itemId = parseQrItemId(rawCode);
   if (!itemId) return;
-
-  const matched = getItemById(itemId);
-  if (matched) {
-    state.inventoryFilters = { search: matched.item_id, category: 'all', location: 'all', pool: 'all', status: 'all', page: 1 };
-    setActiveTab('inventory');
-    showToast(`QR matched: ${matched.name} (${matched.item_id})`, 'success', 3200);
-    openAddToCartModal(matched.item_id, showToast);
-  } else {
-    state.inventoryFilters = { search: itemId, category: 'all', location: 'all', pool: 'all', status: 'all', page: 1 };
-    setActiveTab('inventory');
-    showToast(`No exact SKU "${itemId}" in accessible catalog — filtered by scanned text.`, 'warning', 4500);
-  }
+  openItemDetailModal(itemId);
 }
 
 /* =========================================================================
@@ -3710,8 +3870,7 @@ function bindGlobalEvents() {
     handleQrDecodedItem(val);
   });
 
-  // AI Assistant Triggers
-  document.getElementById('btn-header-ai')?.addEventListener('click', openAiDrawer);
+  // AI Assistant Triggers (floating FAB only)
   document.getElementById('ai-fab')?.addEventListener('click', openAiDrawer);
   document.getElementById('btn-ai-close')?.addEventListener('click', closeAiDrawer);
   document.getElementById('ai-drawer-backdrop')?.addEventListener('click', closeAiDrawer);
@@ -3736,7 +3895,7 @@ function bindGlobalEvents() {
 
   // Lightbox & Modal Backdrops
   document.getElementById('btn-close-lightbox')?.addEventListener('click', () => closeModal('modal-lightbox'));
-  ['modal-qr-scanner', 'modal-borrow', 'modal-action', 'modal-lightbox'].forEach((id) => {
+  ['modal-qr-scanner', 'modal-borrow', 'modal-action', 'modal-lightbox', 'modal-line-id'].forEach((id) => {
     document.getElementById(id)?.addEventListener('click', (e) => {
       if (e.target.id === id) {
         if (id === 'modal-qr-scanner') closeQrModal();
@@ -3745,9 +3904,14 @@ function bindGlobalEvents() {
     });
   });
 
-  // Escape Key closes drawers/modals/dropdowns (never login overlay)
+  // Escape Key closes drawers/modals/dropdowns (never login overlay or blocking LINE ID modal)
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    const lineIdModal = document.getElementById('modal-line-id');
+    if (lineIdModal && !lineIdModal.classList.contains('hidden')) {
+      if (lineIdModal.dataset.blocking === '1') return;
+      return closeModal('modal-line-id');
+    }
     if (demoMenuOpen) {
       demoMenuOpen = false;
       renderAuthHeader();
@@ -3943,9 +4107,16 @@ function bindGlobalEvents() {
       return;
     }
 
-    // Google Sign Out
+    // Google Sign Out & Edit LINE ID
     if (target.closest('[data-action="google-signout"]')) {
       handleSignOut();
+      return;
+    }
+    if (target.closest('[data-action="edit-line-id"]')) {
+      demoMenuOpen = false;
+      renderAuthHeader();
+      refreshIcons();
+      openLineIdModal({ blocking: false, currentLineId: state.authUser?.line_id || '' });
       return;
     }
 
@@ -4083,8 +4254,26 @@ function bindGlobalEvents() {
     const addCartBtn = target.closest('[data-open-add-cart]');
     if (addCartBtn) return openAddToCartModal(addCartBtn.dataset.openAddCart, showToast);
 
+    const detailAddBtn = target.closest('[data-detail-add-cart]');
+    if (detailAddBtn) {
+      closeModal('modal-action');
+      return openAddToCartModal(detailAddBtn.dataset.detailAddCart, showToast);
+    }
+
+    const itemDetailBtn = target.closest('[data-open-item-detail]');
+    if (itemDetailBtn) return openItemDetailModal(itemDetailBtn.dataset.openItemDetail);
+
+    const borrowerProfileBtn = target.closest('[data-open-borrower-profile]');
+    if (borrowerProfileBtn) {
+      return openBorrowerProfileModal(borrowerProfileBtn.dataset.openBorrowerProfile, showToast);
+    }
+
     const stockEditBtn = target.closest('[data-open-stock-editor]');
-    if (stockEditBtn) return openStockEditorModal(stockEditBtn.dataset.openStockEditor || null, showToast);
+    if (stockEditBtn) {
+      return requestStockEditorAccess(stockEditBtn.dataset.openStockEditor || null, {
+        prefillItemId: stockEditBtn.dataset.prefillItemId || '',
+      });
+    }
 
     const editReqBtn = target.closest('[data-open-edit-req]');
     if (editReqBtn) return openEditRequestModal(editReqBtn.dataset.openEditReq);
@@ -4149,16 +4338,15 @@ function bindGlobalEvents() {
       const txId = reviewBtn.dataset.reviewTx;
       const decision = reviewBtn.dataset.reviewDecision;
       const loan = getLoanById(txId);
-      const isPendingAdvisor =
-        (loan?.effective_status || loan?.status) === 'Pending Advisor' ||
-        reviewBtn.dataset.overrideAdvisor === '1';
+      const isPendingAck =
+        isPendingAcknowledgement(loan) || reviewBtn.dataset.overrideAdvisor === '1';
 
-      if (isPendingAdvisor) {
+      if (isPendingAck) {
         if (!isAdmin()) {
-          showToast('Waiting for advisor email confirmation.', 'warning');
+          showToast('Waiting for lecturer acknowledgement.', 'warning');
           return;
         }
-        if (!window.confirm('Advisor has not confirmed via email yet. Override and proceed?')) {
+        if (!window.confirm('Lecturer has not acknowledged via email yet. Override and proceed?')) {
           return;
         }
       }
@@ -4173,13 +4361,13 @@ function bindGlobalEvents() {
           approved_due_date: decision === 'approve' ? vals.approved_due_date : undefined,
           assigned_units: decision === 'approve' ? vals.assigned_units : '',
           approval_notes: vals.approval_notes,
-          ...(isPendingAdvisor ? { override_advisor: true } : {}),
+          ...(isPendingAck ? { override_advisor: true } : {}),
         });
         await loadDashboard({ refresh: true, silent: true });
         showToast(
           `${txId} ${
             decision === 'approve'
-              ? isPendingAdvisor
+              ? isPendingAck
                 ? 'approved via Admin override (stock allocated)'
                 : 'approved (stock allocated)'
               : 'rejected'
@@ -4344,7 +4532,7 @@ function bindGlobalEvents() {
         closeCartDrawer();
         await loadDashboard({ refresh: true, silent: true });
         showToast(
-          `Cart submitted${res.batch_id ? ` (${res.batch_id})` : ''}${advisor_email ? ' — advisor confirmation link queued' : ''}.${previewSuffix()}`,
+          `Cart submitted${res.batch_id ? ` (${res.batch_id})` : ''}${advisor_email ? ' — email notification queued' : ''}.${previewSuffix()}`,
           'success',
           5000
         );
@@ -4588,14 +4776,16 @@ function bindGlobalEvents() {
       return;
     }
 
-    // 9. Admin Upsert Inventory Item (`upsert_inventory_item`)
+    // 9. Upsert Inventory Item (`upsert_inventory_item`, Admin Direct or Supervisor w/ Stock Key)
     if (form.id === 'form-stock-editor') {
       e.preventDefault();
+      const editItemId = form.dataset.editItemId || '';
       const submitBtn = form.querySelector('button[type="submit"]');
       setButtonLoading(submitBtn, true, 'Saving Item…');
       try {
+        const rawItemId = form.querySelector('#stock-item-id')?.value?.trim() || '';
         const params = {
-          item_id: form.querySelector('#stock-item-id')?.value?.trim() || '',
+          item_id: rawItemId || 'AUTO',
           name: form.querySelector('#stock-name')?.value?.trim() || '',
           category: form.querySelector('#stock-category')?.value?.trim() || '',
           brand: form.querySelector('#stock-brand')?.value?.trim() || '',
@@ -4613,16 +4803,108 @@ function bindGlobalEvents() {
           photo_url: form.querySelector('#stock-photo-url')?.value?.trim() || '',
           notes: form.querySelector('#stock-notes')?.value?.trim() || '',
         };
-        await upsertInventoryItem(params);
+        const res = await upsertInventoryItem(params);
+        const savedId = res?.item_id || (params.item_id !== 'AUTO' ? params.item_id : params.name);
         closeModal('modal-action');
         await loadDashboard({ refresh: true, silent: true });
-        showToast(`Saved inventory item ${params.item_id}.${previewSuffix()}`, 'success');
+        showToast(`Saved inventory item ${savedId}.${previewSuffix()}`, 'success');
       } catch (err) {
         if (err?.authError) return;
+        if (err?.stockKeyRequired) {
+          clearStoredStockKey();
+          openStockKeyModal({
+            itemId: editItemId || null,
+            errorMessage: err.message || 'Stock Access Key is invalid or expired. Please enter the current key.',
+          });
+          return;
+        }
         showToast(err?.message || 'Failed to save inventory item.', 'error', 6000);
       } finally {
         setButtonLoading(submitBtn, false);
       }
+      return;
+    }
+
+    // 10. Save Real User LINE ID (`update_my_profile`)
+    if (form.id === 'form-line-id') {
+      e.preventDefault();
+      const lineIdVal = form.querySelector('#line-id-input')?.value?.trim() || '';
+      const errBox = form.querySelector('#line-id-error');
+      if (!lineIdVal) {
+        if (errBox) {
+          errBox.textContent = 'Please enter your LINE ID.';
+          errBox.classList.remove('hidden');
+        }
+        return;
+      }
+
+      if (errBox) errBox.classList.add('hidden');
+      const submitBtn = form.querySelector('button[type="submit"]');
+      setButtonLoading(submitBtn, true, 'Saving…');
+      try {
+        await updateMyProfile({ line_id: lineIdVal });
+        if (state.authUser) {
+          state.authUser.line_id = lineIdVal;
+          saveCachedAuthUser(state.authUser);
+          const authEmailLow = state.authUser.email?.toLowerCase();
+          const matchedUser = state.users.find((u) => u.email.toLowerCase() === authEmailLow);
+          if (matchedUser) matchedUser.line_id = lineIdVal;
+          if (state.effectiveUser?.email?.toLowerCase() === authEmailLow) {
+            state.effectiveUser.line_id = lineIdVal;
+          }
+        }
+        state.lineIdGate.needs_line_id = false;
+        closeModal('modal-line-id', { force: true });
+        renderAuthHeader();
+        refreshIcons();
+        showToast(`LINE ID saved (${lineIdVal}).${previewSuffix()}`, 'success', 3200);
+        consumePendingDeepLink();
+      } catch (err) {
+        if (err?.authError) return;
+        if (errBox) {
+          errBox.textContent = err?.message || 'Could not save LINE ID. Please try again.';
+          errBox.classList.remove('hidden');
+        }
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+      return;
+    }
+
+    // 11. Verify Supervisor Stock Access Key (`verify_stock_key`)
+    if (form.id === 'form-verify-stock-key') {
+      e.preventDefault();
+      const stockKey = form.querySelector('#stock-access-key-input')?.value?.trim() || '';
+      const targetItemId = form.dataset.targetItemId || null;
+      const prefillItemId = form.dataset.prefillItemId || '';
+      const errBox = form.querySelector('#stock-key-error');
+
+      if (!stockKey) {
+        if (errBox) {
+          errBox.textContent = 'Please enter the Stock Access Key.';
+          errBox.classList.remove('hidden');
+        }
+        return;
+      }
+
+      if (errBox) errBox.classList.add('hidden');
+      const submitBtn = form.querySelector('button[type="submit"]');
+      setButtonLoading(submitBtn, true, 'Verifying…');
+      try {
+        await verifyStockKey(stockKey);
+        saveStoredStockKey(stockKey);
+        openStockEditorModal(targetItemId, showToast, { prefillItemId });
+      } catch (err) {
+        if (err?.authError) return;
+        clearStoredStockKey();
+        if (errBox) {
+          errBox.textContent = err?.message || 'Invalid Stock Access Key.';
+          errBox.classList.remove('hidden');
+        }
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+      return;
     }
   });
 }
@@ -4632,6 +4914,7 @@ function bindGlobalEvents() {
  * ========================================================================= */
 
 function boot() {
+  captureInitialDeepLink();
   setAuthErrorHandler(handleSessionExpired);
   bindGlobalEvents();
   updateCartBadges();

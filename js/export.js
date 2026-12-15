@@ -6,7 +6,7 @@
  * files for any active table.
  */
 
-import { state, toYmd, getTodayMidnight, getEffectiveUser } from './state.js';
+import { state, toYmd, getTodayMidnight, getEffectiveUser } from './state.js?v=4.2';
 
 function getDateStamp() {
   return toYmd(getTodayMidnight());
@@ -33,14 +33,14 @@ function buildKpiSummaryRows() {
     { Metric: 'Report Generated At', Value: generated },
     { Metric: 'Exported By', Value: user ? `${user.full_name} (${user.email})` : 'Admin' },
     { Metric: 'Total Usable Inventory SKUs', Value: k.total_items },
-    { Metric: 'Pending Advisor Confirmation', Value: k.pending_advisor },
+    { Metric: 'Pending Acknowledgement', Value: k.pending_acknowledgement },
     { Metric: 'Pending Approval Queue', Value: k.pending_approval },
     { Metric: 'Waiting for Collection / Handover', Value: k.waiting_collection },
     { Metric: 'Active Loans', Value: k.active_loans },
     { Metric: 'Overdue Loans', Value: k.overdue_loans },
     { Metric: 'Returned by User (Awaiting Receipt)', Value: k.returned_by_user },
     { Metric: 'Pending Inspection', Value: k.pending_inspection },
-    { Metric: 'Open Broken / Corrective Cases', Value: k.broken_open },
+    { Metric: 'Open Disputes', Value: k.disputes_open },
     { Metric: 'Items Expiring <= 30 Days', Value: k.expiring_soon },
     { Metric: 'Expired Items', Value: k.expired_items },
   ];
@@ -150,7 +150,7 @@ export function exportAdminWorkbookXlsx() {
 
   appendSheet('KPI Summary', buildKpiSummaryRows());
   appendSheet('Usable Inventory', mapInventoryRows());
-  appendSheet('Broken Inventory', mapBrokenRows());
+  appendSheet('Disputes', mapBrokenRows());
   appendSheet('Borrow Logs', mapBorrowLogRows());
 
   XLSX.writeFile(wb, `RAI_Inventory_Report_${getDateStamp()}.xlsx`);
@@ -188,7 +188,7 @@ export function exportDatasetCsv(kind, customRows = null) {
   if (kind === 'inventory') {
     exportObjectsToCsv(mapInventoryRows(customRows || state.inventory), `RAI_Usable_Inventory_${stamp}.csv`);
   } else if (kind === 'broken') {
-    exportObjectsToCsv(mapBrokenRows(customRows || state.broken_inventory), `RAI_Broken_Inventory_${stamp}.csv`);
+    exportObjectsToCsv(mapBrokenRows(customRows || state.broken_inventory), `RAI_Disputes_${stamp}.csv`);
   } else if (kind === 'borrow_logs') {
     exportObjectsToCsv(mapBorrowLogRows(customRows || state.borrow_logs), `RAI_Borrow_Logs_${stamp}.csv`);
   } else if (kind === 'kpis') {

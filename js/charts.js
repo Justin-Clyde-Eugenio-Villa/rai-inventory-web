@@ -6,7 +6,7 @@
  * and visualizes the full loan status lifecycle with clean destroy/re-render.
  */
 
-import { state, isAdmin, canSeePoolSplit, getVisibleStockCounts } from './state.js';
+import { state, isAdmin, canSeePoolSplit, getVisibleStockCounts } from './state.js?v=4.2';
 
 const chartRegistry = new Map();
 const MAX_CATEGORY_BARS = 10;
@@ -271,6 +271,7 @@ function renderLoanStatusChart() {
   destroyChart('loanStatus');
 
   const palette = {
+    'Pending Acknowledgement': '#FDE047',
     'Pending Advisor': '#FDE047',
     'Pending Approval': '#F59E0B',
     'Waiting for Collection': '#0EA5E9',

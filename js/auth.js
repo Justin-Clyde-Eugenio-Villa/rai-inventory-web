@@ -8,8 +8,8 @@
  *  - allowed_email_domain: Displayed as domain guidance on the login card
  */
 
-import { state, getUserByEmail, getUserIdField, parseBool } from './state.js';
-import { ID_TOKEN_STORAGE_KEY, getStoredIdToken } from './api.js';
+import { state, getUserByEmail, getUserIdField, parseBool } from './state.js?v=4.2';
+import { ID_TOKEN_STORAGE_KEY, getStoredIdToken } from './api.js?v=4.2';
 
 const DEMO_STORAGE_KEY = 'rai_demo_user_email';
 const AUTH_USER_STORAGE_KEY = 'rai_auth_user';
@@ -137,6 +137,7 @@ export function clearAuthSession() {
   state.authUser = null;
   state.effectiveUser = null;
   state.activeUser = null;
+  state.lineIdGate.needs_line_id = false;
 }
 
 export function setAuthUserFromVerification(res, idToken) {
@@ -158,10 +159,19 @@ export function setAuthUserFromVerification(res, idToken) {
     email,
     full_name: fullName,
     student_or_staff_id: String(getUserIdField(rawUser) || '').trim(),
+    line_id: String(rawUser.line_id || res?.line_id || '').trim(),
+    auto_registered: parseBool(rawUser.auto_registered ?? res?.auto_registered),
     role: String(rawUser.role || res?.role || 'Student').trim(),
     standing: String(rawUser.standing || res?.standing || 'Good').trim(),
     picture: String(rawUser.picture || res?.picture || jwt.picture || '').trim(),
   };
+
+  if (res?.require_line_id !== undefined) {
+    state.lineIdGate.require_line_id = parseBool(res.require_line_id);
+  }
+  if (res?.needs_line_id !== undefined) {
+    state.lineIdGate.needs_line_id = parseBool(res.needs_line_id);
+  }
 
   state.authUser = normalized;
   saveCachedAuthUser(normalized);

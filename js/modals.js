@@ -21,19 +21,26 @@ import {
   getDisplayImageUrl,
   getTodayMidnight,
   toYmd,
+  formatDateShort,
   formatDateTime,
   getDefaultDueDate,
   getExpiryInfo,
   checkItemCartEligibility,
   isAdmin,
+  canSeePoolSplit,
+  canShowItemIds,
+  canManageStock,
+  canViewBorrowerProfiles,
   getDefaultPoolForRole,
   getVisibleStockCounts,
   getItemById,
+  getUserByEmail,
   getEnrichedLoans,
   getEnrichedBrokenInventory,
   parseNumber,
-} from './state.js';
-import { compressImageFile, uploadPhoto } from './api.js';
+} from './state.js?v=4.2';
+import { compressImageFile, uploadPhoto } from './api.js?v=4.2';
+import { getRoleBadgeClasses, getStandingBadgeClasses } from './auth.js?v=4.2';
 
 function refreshIcons() {
   if (window.lucide && typeof window.lucide.createIcons === 'function') {
@@ -41,9 +48,12 @@ function refreshIcons() {
   }
 }
 
-export function closeModal(modalId) {
+export function closeModal(modalId, { force = false } = {}) {
   const modal = document.getElementById(modalId);
   if (!modal) return;
+  if (modalId === 'modal-line-id' && modal.dataset.blocking === '1' && !force) {
+    return;
+  }
   modal.classList.add('hidden');
   if (modalId === 'modal-action') {
     const content = document.getElementById('modal-action-content');
@@ -234,6 +244,7 @@ export function openAddToCartModal(itemId, notify) {
   const todayStr = toYmd(getTodayMidnight());
   const defaultDue = getDefaultDueDate();
   const admin = isAdmin();
+  const showIds = canShowItemIds();
   const hasReserved = admin && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
   const defaultPool = admin ? eligibility.pools[0] || 'Public' : getDefaultPoolForRole();
   const visibleCounts = getVisibleStockCounts(item, admin);
@@ -250,7 +261,7 @@ export function openAddToCartModal(itemId, notify) {
     <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-3">
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-[#F97316] text-white">${escapeHtml(item.item_id)}</span>
+          ${showIds ? `<span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-[#F97316] text-white">${escapeHtml(item.item_id)}</span>` : ''}
           ${item.is_bulk ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">BULK</span>` : ''}
           <span class="text-xs font-semibold text-slate-500">${escapeHtml([item.location, item.detailed_loc].filter(Boolean).join(' · ') || 'Lab Storage')}</span>
         </div>
@@ -442,6 +453,7 @@ export function openEditRequestModal(txId) {
 
   const item = loan.item;
   const admin = isAdmin();
+  const showIds = canShowItemIds();
   const hasReserved = admin && item && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
   const defaultHiddenPool = admin ? loan.pool_type || 'Public' : getDefaultPoolForRole();
   const todayStr = toYmd(getTodayMidnight());
@@ -460,7 +472,7 @@ export function openEditRequestModal(txId) {
     <form id="form-edit-request" data-tx-id="${escapeHtml(loan.tx_id)}" class="p-5 space-y-4">
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
         <p class="font-extrabold text-slate-900">${escapeHtml(loan.displayName)}</p>
-        <p class="text-slate-500 font-mono-code mt-0.5">${escapeHtml(loan.item_id)} · Current Status: ${escapeHtml(loan.effective_status || loan.status)}</p>
+        <p class="text-slate-500 font-mono-code mt-0.5">${showIds ? `${escapeHtml(loan.item_id)} · ` : ''}Current Status: ${escapeHtml(loan.effective_status || loan.status)}</p>
       </div>
 
       ${
@@ -627,7 +639,7 @@ export function openHandoverModal(txId, notify) {
     <form id="form-confirm-handover" data-tx-id="${escapeHtml(loan.tx_id)}" class="p-5 space-y-4">
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
         <p><strong>Item:</strong> ${escapeHtml(loan.displayName)} (<span class="font-mono-code">${escapeHtml(loan.item_id)}</span>)</p>
-        <p><strong>Borrower:</strong> ${escapeHtml(loan.borrowerDisplayName)} · <strong>Approved Qty:</strong> ${escapeHtml(loan.qty)} (${escapeHtml(loan.pool_type)})</p>
+        <p><strong>Borrower:</strong> ${escapeHtml(loan.borrowerDisplayName)} · <strong>Approved Qty:</strong> ${escapeHtml(loan.qty)}${isAdmin() ? ` (${escapeHtml(loan.pool_type)})` : ''}</p>
       </div>
 
       <div>
@@ -801,7 +813,7 @@ export function openInspectReturnModal(txId, notify) {
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex items-center justify-between gap-2">
         <div>
           <p class="font-extrabold text-slate-900">${escapeHtml(loan.displayName)}</p>
-          <p class="text-slate-500">${escapeHtml(loan.borrowerDisplayName)} · Pool: ${escapeHtml(loan.pool_type)}</p>
+          <p class="text-slate-500">${escapeHtml(loan.borrowerDisplayName)}${isAdmin() ? ` · Pool: ${escapeHtml(loan.pool_type)}` : ''}</p>
         </div>
         <div class="text-right shrink-0">
           <div class="text-[10px] font-bold uppercase text-slate-400">Approved Qty</div>
@@ -1094,6 +1106,7 @@ export function openBorrowerCorrectiveModal(brokenId, notify) {
   if (!modal || !content) return;
 
   const isLost = String(row.issue_type || '').toLowerCase() === 'lost';
+  const showIds = canShowItemIds();
   const actions = [
     'Acknowledge & Discuss',
     'Will Bring Physical Replacement',
@@ -1111,7 +1124,7 @@ export function openBorrowerCorrectiveModal(brokenId, notify) {
             ${escapeHtml(row.issue_type)}
           </span>
         </div>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">Respond / Add Note to Corrective Case</h3>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">Respond / Add Note to Dispute</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
@@ -1120,7 +1133,7 @@ export function openBorrowerCorrectiveModal(brokenId, notify) {
 
     <form id="form-borrower-corrective" data-broken-id="${escapeHtml(row.broken_id)}" class="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
-        <p class="font-extrabold text-slate-900">${escapeHtml(row.displayName)} (<span class="font-mono-code">${escapeHtml(row.item_id)}</span>)</p>
+        <p class="font-extrabold text-slate-900">${escapeHtml(row.displayName)}${showIds ? ` (<span class="font-mono-code">${escapeHtml(row.item_id)}</span>)` : ''}</p>
         <p class="text-slate-600">TX ${escapeHtml(row.tx_id || '—')} · Open Qty: <strong class="font-mono-code">${escapeHtml(row.remaining_qty || row.qty)}</strong></p>
         ${row.inspection_notes ? `<p class="text-slate-600 pt-0.5"><strong>Lab Inspection Note:</strong> ${escapeHtml(row.inspection_notes)}</p>` : ''}
       </div>
@@ -1167,10 +1180,10 @@ export function openBorrowerCorrectiveModal(brokenId, notify) {
 }
 
 /* =========================================================================
- * 8. ADMIN STOCK EDITOR MODAL (Add / Edit Usable Inventory Item)
+ * 8. STOCK EDITOR MODAL (Admin Direct / Supervisor Key-Verified)
  * ========================================================================= */
 
-export function openStockEditorModal(itemId = null, notify) {
+export function openStockEditorModal(itemId = null, notify, { prefillItemId = '' } = {}) {
   const existing = itemId ? getItemById(itemId) : null;
   const isEdit = Boolean(existing);
 
@@ -1178,8 +1191,11 @@ export function openStockEditorModal(itemId = null, notify) {
   const content = document.getElementById('modal-action-content');
   if (!modal || !content) return;
 
+  content.classList.remove('max-w-2xl');
+  content.classList.add('max-w-lg');
+
   const item = existing || {
-    item_id: '',
+    item_id: prefillItemId || '',
     name: '',
     category: '',
     brand: '',
@@ -1201,25 +1217,29 @@ export function openStockEditorModal(itemId = null, notify) {
   content.innerHTML = `
     <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between">
       <div>
-        <span class="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F97316] text-white">Admin Stock Editor</span>
-        <h3 class="text-base font-extrabold text-slate-900 mt-1">${isEdit ? `Edit ${escapeHtml(item.item_id)}` : 'Add New Inventory Item'}</h3>
+        <span class="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F97316] text-white">
+          ${isAdmin() ? 'Admin Stock Editor' : 'Stock Editor (Authorized)'}
+        </span>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1">${isEdit ? `Edit ${escapeHtml(item.item_id)}` : 'New Item Entry'}</h3>
       </div>
       <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
         <i data-lucide="x" class="w-5 h-5"></i>
       </button>
     </div>
 
-    <form id="form-stock-editor" class="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+    <form id="form-stock-editor" data-edit-item-id="${escapeHtml(isEdit ? item.item_id : '')}" class="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
-          <label for="stock-item-id" class="block text-xs font-bold text-slate-700 mb-1">Item ID <span class="text-red-500">*</span></label>
+          <label for="stock-item-id" class="block text-xs font-bold text-slate-700 mb-1">
+            Item ID ${isEdit ? '' : '<span class="font-normal text-slate-400">(Optional — blank for AUTO)</span>'}
+          </label>
           <input
             type="text"
             id="stock-item-id"
             name="item_id"
             value="${escapeHtml(item.item_id)}"
-            ${isEdit ? 'readonly' : 'required'}
-            placeholder="e.g. RAI-SEN-010"
+            ${isEdit ? 'readonly' : ''}
+            placeholder="Leave blank for auto ID &amp; QR"
             class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono-code font-bold ${isEdit ? 'bg-slate-100 text-slate-600' : 'bg-white'} focus:outline-none focus:ring-2 focus:ring-[#F97316]"
           />
         </div>
@@ -1518,4 +1538,605 @@ export function openOtherCategoriesModal(otherCategories = [], otherTotals = {})
   document.body.classList.add('overflow-hidden');
   refreshIcons();
   setTimeout(() => searchInput?.focus(), 60);
+}
+
+/* =========================================================================
+ * 10. FIRST-LOGIN LINE ID GATE & PROFILE EDIT MODAL
+ * ========================================================================= */
+
+export function openLineIdModal({ blocking = true, currentLineId = '', errorMessage = '' } = {}) {
+  const modal = document.getElementById('modal-line-id');
+  const content = document.getElementById('modal-line-id-content');
+  if (!modal || !content) return;
+
+  modal.dataset.blocking = blocking ? '1' : '0';
+
+  content.innerHTML = `
+    <div class="rai-brand-stripe h-1.5 w-full"></div>
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-[#F97316] to-[#F59E0B] text-white flex items-center justify-center shadow-sm">
+          <i data-lucide="message-circle" class="w-4 h-4"></i>
+        </div>
+        <h3 id="line-id-modal-title" class="text-base font-extrabold text-slate-900">
+          ${blocking ? 'Enter Your LINE ID' : 'Update LINE ID'}
+        </h3>
+      </div>
+      ${
+        blocking
+          ? ''
+          : `<button type="button" data-close-modal="modal-line-id" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white" aria-label="Close">
+              <i data-lucide="x" class="w-5 h-5"></i>
+            </button>`
+      }
+    </div>
+
+    <form id="form-line-id" data-blocking="${blocking ? '1' : '0'}" class="p-5 space-y-4">
+      <div id="line-id-error" class="${errorMessage ? '' : 'hidden'} p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-800">
+        ${escapeHtml(errorMessage)}
+      </div>
+
+      <div>
+        <label for="line-id-input" class="block text-xs font-bold text-slate-700 mb-1.5">
+          LINE ID <span class="text-red-500">*</span>
+        </label>
+        <input
+          type="text"
+          id="line-id-input"
+          name="line_id"
+          value="${escapeHtml(currentLineId)}"
+          required
+          autocomplete="off"
+          placeholder="Your LINE ID"
+          class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+        />
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-1">
+        ${
+          blocking
+            ? ''
+            : `<button type="button" data-close-modal="modal-line-id" class="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+                Cancel
+              </button>`
+        }
+        <button type="submit" class="btn-rai-primary ${blocking ? 'w-full' : 'flex-1'} py-2.5 px-5 rounded-xl text-sm font-bold">
+          ${blocking ? 'Save &amp; Continue' : 'Save LINE ID'}
+        </button>
+      </div>
+    </form>
+  `;
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
+  setTimeout(() => document.getElementById('line-id-input')?.focus(), 60);
+}
+
+/* =========================================================================
+ * 11. SUPERVISOR STOCK ACCESS KEY MODAL
+ * ========================================================================= */
+
+export function openStockKeyModal({ itemId = null, prefillItemId = '', errorMessage = '' } = {}) {
+  const modal = document.getElementById('modal-action');
+  const content = document.getElementById('modal-action-content');
+  if (!modal || !content) return;
+
+  content.classList.remove('max-w-2xl');
+  content.classList.add('max-w-lg');
+
+  content.innerHTML = `
+    <div class="px-5 py-4 border-b border-amber-200 bg-gradient-to-r from-amber-50 to-orange-50 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl bg-[#F59E0B] text-white flex items-center justify-center shadow-sm">
+          <i data-lucide="key-round" class="w-4 h-4"></i>
+        </div>
+        <div>
+          <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">Supervisor Verification</span>
+          <h3 class="text-base font-extrabold text-slate-900">Stock Access Key Required</h3>
+        </div>
+      </div>
+      <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <form
+      id="form-verify-stock-key"
+      data-target-item-id="${escapeHtml(itemId || '')}"
+      data-prefill-item-id="${escapeHtml(prefillItemId || '')}"
+      class="p-5 space-y-4"
+    >
+      <p class="text-xs text-slate-600">
+        Enter the lab Stock Access Key to add or modify inventory records during this session.
+      </p>
+
+      <div id="stock-key-error" class="${errorMessage ? '' : 'hidden'} p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-800">
+        ${escapeHtml(errorMessage)}
+      </div>
+
+      <div>
+        <label for="stock-access-key-input" class="block text-xs font-bold text-slate-700 mb-1.5">
+          Stock Access Key <span class="text-red-500">*</span>
+        </label>
+        <input
+          type="password"
+          id="stock-access-key-input"
+          name="stock_key"
+          required
+          autocomplete="off"
+          placeholder="Enter Stock Access Key…"
+          class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316]"
+        />
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+        <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+          Cancel
+        </button>
+        <button type="submit" class="btn-rai-primary px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold">
+          Verify &amp; Continue
+        </button>
+      </div>
+    </form>
+  `;
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
+  setTimeout(() => document.getElementById('stock-access-key-input')?.focus(), 60);
+}
+
+/* =========================================================================
+ * 12. BORROWER PROFILE MODAL (Admin & Supervisor Only)
+ * ========================================================================= */
+
+export function openBorrowerProfileModal(borrowerEmail, notify) {
+  if (!canViewBorrowerProfiles()) return;
+  const emailClean = String(borrowerEmail || '').trim();
+  if (!emailClean) return;
+
+  const modal = document.getElementById('modal-action');
+  const content = document.getElementById('modal-action-content');
+  if (!modal || !content) return;
+
+  content.classList.remove('max-w-lg');
+  content.classList.add('max-w-2xl');
+
+  const needle = emailClean.toLowerCase();
+  const user = getUserByEmail(emailClean);
+  const allLoans = getEnrichedLoans()
+    .filter((l) => String(l.borrower_email || '').toLowerCase() === needle)
+    .sort((a, b) => String(b.tx_id).localeCompare(String(a.tx_id)));
+
+  const allDisputes = getEnrichedBrokenInventory()
+    .filter((b) => String(b.borrower_email || b.loan?.borrower_email || '').toLowerCase() === needle)
+    .sort((a, b) => (a.is_resolved !== b.is_resolved ? (a.is_resolved ? 1 : -1) : String(b.broken_id).localeCompare(String(a.broken_id))));
+
+  const closedStatuses = new Set(['Cleared & Restocked', 'Cleared - Resolved', 'Rejected', 'Cancelled']);
+  const activeLoans = allLoans.filter((l) => !closedStatuses.has(l.effective_status));
+  const historyLoans = allLoans.filter((l) => closedStatuses.has(l.effective_status));
+
+  const displayName = user?.full_name || allLoans[0]?.borrowerDisplayName || allDisputes[0]?.borrowerDisplayName || emailClean;
+  const role = user?.role || 'Student';
+  const standing = user?.standing || 'Good';
+  const idNum = user?.student_or_staff_id || '—';
+  const lineId = String(user?.line_id || '').trim();
+
+  const statusPill = (st) => {
+    const map = {
+      'Pending Acknowledgement': 'bg-yellow-50 text-amber-900 border-yellow-300',
+      'Pending Approval': 'bg-amber-100 text-amber-950 border-amber-300',
+      'Waiting for Collection': 'bg-sky-100 text-sky-900 border-sky-200',
+      Active: 'bg-orange-100 text-orange-900 border-orange-200',
+      Overdue: 'bg-red-100 text-red-800 border-red-200',
+      'Returned by User': 'bg-teal-100 text-teal-900 border-teal-200',
+      'Pending Inspection': 'bg-indigo-100 text-indigo-900 border-indigo-200',
+      'Pending Corrective Action': 'bg-violet-100 text-violet-900 border-violet-200',
+      'Cleared & Restocked': 'bg-emerald-100 text-emerald-800 border-emerald-200',
+      'Cleared - Resolved': 'bg-emerald-50 text-emerald-800 border-emerald-300',
+      Rejected: 'bg-slate-200 text-slate-700 border-slate-300',
+      Cancelled: 'bg-slate-100 text-slate-500 border-slate-200',
+    };
+    const cls = map[st] || 'bg-slate-100 text-slate-700 border-slate-200';
+    return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${cls}">${escapeHtml(st)}</span>`;
+  };
+
+  content.innerHTML = `
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border ${getRoleBadgeClasses(role)}">${escapeHtml(role)}</span>
+          <span class="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border ${getStandingBadgeClasses(standing)}">${escapeHtml(standing)}</span>
+        </div>
+        <h3 class="text-base sm:text-lg font-extrabold text-slate-900 truncate mt-1">${escapeHtml(displayName)}</h3>
+      </div>
+      <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <div class="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+      <!-- Details Card -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs">
+        <div>
+          <span class="text-[10px] font-bold uppercase text-slate-400 block">Email</span>
+          <span class="font-mono-code font-semibold text-slate-800 break-all">${escapeHtml(emailClean)}</span>
+        </div>
+        <div>
+          <span class="text-[10px] font-bold uppercase text-slate-400 block">Student / Staff ID</span>
+          <span class="font-mono-code font-bold text-slate-900">${escapeHtml(idNum)}</span>
+        </div>
+        <div class="sm:col-span-2 flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
+          <div>
+            <span class="text-[10px] font-bold uppercase text-slate-400 block">LINE ID</span>
+            ${
+              lineId
+                ? `<span class="font-mono-code text-sm font-extrabold text-emerald-700">${escapeHtml(lineId)}</span>`
+                : `<span class="text-slate-400 italic">Not set</span>`
+            }
+          </div>
+          ${
+            lineId
+              ? `<button
+                  type="button"
+                  id="btn-copy-borrower-line-id"
+                  data-copy-text="${escapeHtml(lineId)}"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition"
+                >
+                  <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                  <span>Copy LINE ID</span>
+                </button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      <!-- Active & In-Progress Borrows -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Active &amp; In-Progress Borrows</h4>
+          <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">${activeLoans.length}</span>
+        </div>
+        ${
+          activeLoans.length === 0
+            ? `<p class="text-xs text-slate-400 bg-slate-50 border border-slate-100 rounded-xl p-3 text-center">No active, overdue, or in-progress borrows.</p>`
+            : `<div class="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                ${activeLoans
+                  .map(
+                    (l) => `
+                    <div class="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div class="min-w-0">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono-code text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(l.tx_id)}</span>
+                          ${statusPill(l.effective_status)}
+                        </div>
+                        <p class="font-bold text-slate-900 mt-1">${escapeHtml(l.displayName)} <span class="font-mono-code text-[11px] font-normal text-slate-400">(${escapeHtml(l.item_id)})</span> · <span class="text-[#EA580C]">×${escapeHtml(l.qty)}</span></p>
+                      </div>
+                      <div class="text-[11px] sm:text-right shrink-0 ${l.effective_status === 'Overdue' ? 'text-red-600 font-bold' : 'text-slate-500'}">
+                        <div>Due ${escapeHtml(formatDateShort(l.due_date))}</div>
+                        <div>${escapeHtml(l.dueLabel)}</div>
+                      </div>
+                    </div>
+                  `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <!-- Disputes -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Disputes</h4>
+          <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded-full ${allDisputes.some((b) => !b.is_resolved) ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-600'}">${allDisputes.length}</span>
+        </div>
+        ${
+          allDisputes.length === 0
+            ? `<p class="text-xs text-slate-400 bg-slate-50 border border-slate-100 rounded-xl p-3 text-center">No disputes on record.</p>`
+            : `<div class="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                ${allDisputes
+                  .map(
+                    (b) => `
+                    <div class="p-3 text-xs space-y-1">
+                      <div class="flex flex-wrap items-center justify-between gap-1.5">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono-code text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(b.broken_id)}</span>
+                          <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">${escapeHtml(b.issue_type)} ×${escapeHtml(b.is_resolved ? b.qty : b.remaining_qty)}</span>
+                        </div>
+                        <span class="text-[10px] font-bold px-2 py-0.5 rounded-full border ${b.is_resolved ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-violet-100 text-violet-900 border-violet-200'}">
+                          ${escapeHtml(b.is_resolved ? b.status || 'Resolved' : b.status || 'Open')}
+                        </span>
+                      </div>
+                      <p class="font-bold text-slate-900">${escapeHtml(b.displayName)} <span class="font-mono-code text-[11px] font-normal text-slate-400">(${escapeHtml(b.item_id)})</span></p>
+                      ${b.borrower_action ? `<p class="text-[11px] text-sky-800"><strong>Borrower Reply:</strong> ${escapeHtml(b.borrower_action)}${b.borrower_note ? ` — "${escapeHtml(b.borrower_note)}"` : ''}</p>` : ''}
+                      ${b.resolution_notes ? `<p class="text-[11px] text-emerald-800"><strong>Resolution:</strong> ${escapeHtml(b.resolution_notes)}</p>` : ''}
+                    </div>
+                  `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <!-- Borrow History -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Borrow History</h4>
+          <span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">${historyLoans.length}</span>
+        </div>
+        ${
+          historyLoans.length === 0
+            ? `<p class="text-xs text-slate-400 bg-slate-50 border border-slate-100 rounded-xl p-3 text-center">No past completed, cancelled, or rejected transactions.</p>`
+            : `<div class="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white max-h-56 overflow-y-auto">
+                ${historyLoans
+                  .slice(0, 40)
+                  .map(
+                    (l) => `
+                    <div class="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-xs">
+                      <div class="min-w-0">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono-code text-[10px] font-bold text-slate-700">${escapeHtml(l.tx_id)}</span>
+                          ${statusPill(l.effective_status)}
+                        </div>
+                        <p class="font-semibold text-slate-800 mt-0.5 truncate">${escapeHtml(l.displayName)} ×${escapeHtml(l.qty)}</p>
+                      </div>
+                      <span class="text-[11px] text-slate-400 shrink-0">${escapeHtml(formatDateShort(l.due_date || l.created_at))}</span>
+                    </div>
+                  `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <div class="flex items-center justify-end pt-2 border-t border-slate-100">
+        <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+          Close
+        </button>
+      </div>
+    </div>
+  `;
+
+  const copyBtn = document.getElementById('btn-copy-borrower-line-id');
+  copyBtn?.addEventListener('click', async () => {
+    const text = copyBtn.dataset.copyText || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify?.(`Copied LINE ID: ${text}`, 'success', 2400);
+    } catch {
+      notify?.(`LINE ID: ${text}`, 'info', 3500);
+    }
+  });
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
+}
+
+/* =========================================================================
+ * 13. ITEM DETAIL MODAL (QR Scan, ?item= Deep-Link, & Quick View)
+ * ========================================================================= */
+
+export function openItemDetailModal(itemId) {
+  const modal = document.getElementById('modal-action');
+  const content = document.getElementById('modal-action-content');
+  if (!modal || !content) return;
+
+  const item = getItemById(itemId);
+  const staff = canViewBorrowerProfiles();
+  const showIds = canShowItemIds();
+  const showPoolSplit = canSeePoolSplit();
+
+  content.classList.remove('max-w-2xl');
+  content.classList.add('max-w-lg');
+
+  if (!item) {
+    content.innerHTML = `
+      <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-2">
+        <h3 class="text-base font-extrabold text-slate-900">Equipment Lookup</h3>
+        <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <div class="p-6 text-center space-y-3">
+        <div class="w-12 h-12 mx-auto rounded-2xl bg-amber-50 border border-amber-200 text-[#D97706] flex items-center justify-center">
+          <i data-lucide="lock" class="w-6 h-6"></i>
+        </div>
+        ${
+          staff
+            ? `
+              <h4 class="text-sm font-extrabold text-slate-900">Item Not Found in Usable Inventory</h4>
+              <p class="text-xs text-slate-600">
+                Scanned ID <span class="font-mono-code font-bold text-slate-900">${escapeHtml(itemId)}</span> does not match an active catalog entry.
+              </p>
+              <div class="flex items-center justify-center gap-2 pt-2">
+                <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">Close</button>
+                ${
+                  canManageStock()
+                    ? `<button type="button" data-open-stock-editor="" data-prefill-item-id="${escapeHtml(itemId)}" class="btn-rai-primary px-4 py-2 rounded-xl text-xs font-bold">+ New Item Entry</button>`
+                    : ''
+                }
+              </div>
+            `
+            : `
+              <h4 class="text-sm font-extrabold text-slate-900">Equipment Unavailable</h4>
+              <p class="text-xs sm:text-sm text-slate-600">This item is currently unavailable for public borrowing.</p>
+              <div class="pt-2">
+                <button type="button" data-close-modal="modal-action" class="btn-rai-primary px-5 py-2 rounded-xl text-xs font-bold">OK</button>
+              </div>
+            `
+        }
+      </div>
+    `;
+    modal.classList.remove('hidden');
+    document.body.classList.add('overflow-hidden');
+    refreshIcons();
+    return;
+  }
+
+  const expiry = getExpiryInfo(item);
+  const eligibility = checkItemCartEligibility(item);
+  const counts = getVisibleStockCounts(item, showPoolSplit);
+  const thumbUrl = getDisplayImageUrl(item.photo_url, 700);
+  const origUrl = sanitizeUrl(item.photo_url);
+  const hasReserved = showPoolSplit && (item.reserved_total_qty > 0 || item.reserved_available_qty > 0);
+
+  const activeItemLoans = staff
+    ? getEnrichedLoans().filter(
+        (l) =>
+          l.item_id.toLowerCase() === item.item_id.toLowerCase() &&
+          ['Waiting for Collection', 'Active', 'Overdue', 'Returned by User', 'Pending Inspection'].includes(
+            l.effective_status
+          )
+      )
+    : [];
+
+  content.innerHTML = `
+    <div class="px-5 py-4 border-b border-orange-100 bg-gradient-to-r from-orange-50 to-amber-50 flex items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-1.5">
+          ${showIds ? `<span class="font-mono-code text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(item.item_id)}</span>` : ''}
+          ${item.is_bulk ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded bg-[#F59E0B] text-white">BULK</span>` : ''}
+          <span class="text-[11px] font-bold text-[#EA580C]">${escapeHtml(item.category)}</span>
+        </div>
+        <h3 class="text-base font-extrabold text-slate-900 mt-1 leading-snug">${escapeHtml(item.name)}</h3>
+      </div>
+      <button type="button" data-close-modal="modal-action" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white shrink-0">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <div class="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+      ${
+        thumbUrl
+          ? `
+            <button
+              type="button"
+              data-lightbox-src="${escapeHtml(thumbUrl)}"
+              data-lightbox-orig="${escapeHtml(origUrl || thumbUrl)}"
+              data-lightbox-caption="${escapeHtml(showIds ? `${item.item_id} — ${item.name}` : item.name)}"
+              class="w-full h-40 rounded-xl overflow-hidden border border-slate-200 bg-slate-50 block"
+            >
+              <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.name)}" class="w-full h-full object-cover" />
+            </button>
+          `
+          : ''
+      }
+
+      <!-- Metadata Grid -->
+      <div class="grid grid-cols-2 gap-2.5 text-xs">
+        <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] font-bold uppercase text-slate-400 block">Brand</span>
+          <span class="font-bold text-slate-800">${escapeHtml(item.brand || '—')}</span>
+        </div>
+        <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] font-bold uppercase text-slate-400 block">Location</span>
+          <span class="font-mono-code font-bold text-slate-800">${escapeHtml([item.location, item.detailed_loc].filter(Boolean).join(' · ') || '—')}</span>
+        </div>
+        ${
+          showPoolSplit
+            ? `
+              <div class="p-2.5 rounded-xl bg-orange-50/70 border border-orange-200">
+                <span class="text-[10px] font-bold uppercase text-[#EA580C] block">Public Stock</span>
+                <span class="font-mono-code text-sm font-extrabold text-slate-900">
+                  ${item.is_bulk ? 'BULK' : `${escapeHtml(item.public_available_qty)} / ${escapeHtml(item.public_total_qty)}`}
+                </span>
+              </div>
+              <div class="p-2.5 rounded-xl ${hasReserved ? 'bg-sky-50/70 border border-sky-200' : 'bg-slate-50 border border-slate-200'}">
+                <span class="text-[10px] font-bold uppercase ${hasReserved ? 'text-sky-700' : 'text-slate-400'} block">Reserved Stock</span>
+                <span class="font-mono-code text-sm font-extrabold ${hasReserved ? 'text-sky-900' : 'text-slate-600'}">
+                  ${item.is_bulk ? 'BULK' : `${escapeHtml(item.reserved_available_qty)} / ${escapeHtml(item.reserved_total_qty)}`}
+                </span>
+              </div>
+            `
+            : `
+              <div class="p-2.5 rounded-xl bg-orange-50/70 border border-orange-200">
+                <span class="text-[10px] font-bold uppercase text-[#EA580C] block">Available</span>
+                <span class="font-mono-code text-sm font-extrabold text-slate-900">
+                  ${item.is_bulk ? 'BULK' : escapeHtml(counts.available_qty)}
+                </span>
+              </div>
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span class="text-[10px] font-bold uppercase text-slate-400 block">Status / Expiry</span>
+                <span class="font-bold ${expiry.state === 'expired' ? 'text-red-600' : 'text-slate-800'}">
+                  ${escapeHtml(expiry.state !== 'none' ? expiry.label : item.item_status)}
+                </span>
+              </div>
+            `
+        }
+      </div>
+
+      ${item.notes ? `<p class="text-xs text-slate-600 bg-slate-50 border border-slate-100 rounded-xl p-3">${escapeHtml(item.notes)}</p>` : ''}
+
+      ${
+        !eligibility.allowed
+          ? `<div class="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">${escapeHtml(eligibility.reasons[0])}</div>`
+          : ''
+      }
+
+      ${
+        staff
+          ? `
+            <div class="space-y-2 pt-1">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">Active Loans for This Item</span>
+                <span class="font-mono-code text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-[#EA580C]">${activeItemLoans.length}</span>
+              </div>
+              ${
+                activeItemLoans.length === 0
+                  ? `<p class="text-xs text-slate-400 bg-slate-50 border border-slate-100 rounded-xl p-2.5 text-center">No active loans for this item.</p>`
+                  : `<div class="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                      ${activeItemLoans
+                        .map(
+                          (l) => `
+                          <div class="p-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div class="min-w-0">
+                              <button
+                                type="button"
+                                data-open-borrower-profile="${escapeHtml(l.borrower_email)}"
+                                class="font-bold text-slate-900 hover:text-[#EA580C] underline decoration-orange-300 decoration-dotted underline-offset-2 truncate block"
+                              >${escapeHtml(l.borrowerDisplayName)}</button>
+                              <span class="font-mono-code text-[10px] text-slate-500">${escapeHtml(l.tx_id)} · ×${escapeHtml(l.qty)} · ${escapeHtml(l.effective_status)}</span>
+                            </div>
+                            <span class="text-[11px] font-semibold shrink-0 ${l.effective_status === 'Overdue' ? 'text-red-600' : 'text-slate-600'}">Due ${escapeHtml(formatDateShort(l.due_date))}</span>
+                          </div>
+                        `
+                        )
+                        .join('')}
+                    </div>`
+              }
+            </div>
+          `
+          : ''
+      }
+
+      <div class="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
+        <button type="button" data-close-modal="modal-action" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50">
+          Close
+        </button>
+        ${
+          staff && canManageStock()
+            ? `<button type="button" data-open-stock-editor="${escapeHtml(item.item_id)}" class="px-4 py-2 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-[#EA580C] text-xs font-bold inline-flex items-center gap-1.5">
+                <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
+                <span>Edit Stock</span>
+              </button>`
+            : ''
+        }
+        ${
+          eligibility.allowed
+            ? `<button type="button" data-detail-add-cart="${escapeHtml(item.item_id)}" class="btn-rai-primary px-5 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5">
+                <i data-lucide="shopping-cart" class="w-3.5 h-3.5"></i>
+                <span>Add to Cart</span>
+              </button>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+
+  modal.classList.remove('hidden');
+  document.body.classList.add('overflow-hidden');
+  refreshIcons();
 }

@@ -63,7 +63,7 @@
   </script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="stylesheet" href="css/styles.css?v=4.2" />
 
   <!-- Third-party CDN Libraries -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -148,7 +148,7 @@
           <button
             type="button"
             data-tab="operations"
-            data-role-gate="admin"
+            data-role-gate="ops"
             class="hidden nav-tab-btn flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-xs lg:text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
           >
             <i data-lucide="arrow-left-right" class="w-4 h-4"></i>
@@ -164,8 +164,8 @@
             data-role-gate="broken_access"
             class="hidden nav-tab-btn flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-xs lg:text-sm font-semibold text-slate-600 hover:text-[#EA580C] hover:bg-orange-50/70"
           >
-            <i data-lucide="wrench" class="w-4 h-4"></i>
-            <span id="nav-broken-label">Broken</span>
+            <i data-lucide="shield-alert" class="w-4 h-4"></i>
+            <span id="nav-broken-label">Disputes</span>
             <span
               id="nav-badge-broken"
               class="hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-red-100 text-red-700 border border-red-200"
@@ -203,32 +203,16 @@
             <span class="hidden 2xl:inline">Scan QR</span>
           </button>
 
-          <!-- AI Assistant Header Trigger -->
-          <button
-            type="button"
-            id="btn-header-ai"
-            class="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-gradient-to-r from-[#F97316] to-[#F59E0B] text-white text-xs font-semibold shadow-sm hover:brightness-105 transition"
-            title="Open RAI AI Assistant"
-            aria-label="Open RAI AI Assistant"
-          >
-            <i data-lucide="sparkles" class="w-4 h-4"></i>
-            <span class="hidden 2xl:inline">RAI AI</span>
-            <span
-              id="header-ai-dot"
-              class="w-2 h-2 rounded-full bg-amber-200 ring-2 ring-white/50"
-              title="LLM status"
-            ></span>
-          </button>
-
-          <!-- Manual Sync / Refresh Button -->
+          <!-- Clean Prominent Manual Reload Button (desktop & mobile) -->
           <button
             type="button"
             id="btn-refresh"
-            class="p-2 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-[#F97316] hover:border-orange-200 transition-colors"
-            title="Refresh live data from Google Sheets"
-            aria-label="Refresh data"
+            class="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3.5 sm:px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-slate-700 hover:text-slate-900 text-xs sm:text-sm font-bold shadow-sm transition-colors shrink-0"
+            title="Reload live data from Google Sheets"
+            aria-label="Reload data"
           >
-            <i data-lucide="refresh-cw" id="icon-refresh" class="w-4 h-4"></i>
+            <i data-lucide="refresh-cw" id="icon-refresh" class="w-4 h-4 shrink-0"></i>
+            <span>Reload</span>
           </button>
 
           <!-- Auth Slot (Populated dynamically: Demo Role Switcher + Google Badge/Sign Out) -->
@@ -328,7 +312,7 @@
       <button
         type="button"
         data-tab="operations"
-        data-role-gate="admin"
+        data-role-gate="ops"
         class="hidden mobile-nav-btn relative flex-1 flex flex-col items-center justify-center gap-0.5 text-slate-500 min-w-0"
       >
         <span class="mobile-nav-pill px-2.5 py-1 rounded-full transition-colors">
@@ -348,9 +332,9 @@
         class="hidden mobile-nav-btn relative flex-1 flex flex-col items-center justify-center gap-0.5 text-slate-500 min-w-0"
       >
         <span class="mobile-nav-pill px-2.5 py-1 rounded-full transition-colors">
-          <i data-lucide="wrench" class="w-4 h-4"></i>
+          <i data-lucide="shield-alert" class="w-4 h-4"></i>
         </span>
-        <span id="mobile-broken-label" class="text-[10px] font-semibold truncate">Broken</span>
+        <span id="mobile-broken-label" class="text-[10px] font-semibold truncate">Disputes</span>
         <span
           id="mobile-badge-broken"
           class="hidden absolute top-1 right-2 min-w-[15px] h-4 px-1 flex items-center justify-center text-[9px] font-bold rounded-full bg-red-500 text-white"
@@ -388,7 +372,7 @@
           </div>
           <div>
             <h3 id="qr-modal-title" class="text-base font-bold text-slate-900">Scan Equipment QR Label</h3>
-            <p class="text-xs text-slate-500">Locate item or open Borrow Request instantly</p>
+            <p class="text-xs text-slate-500">Point camera at a label to open Item Details</p>
           </div>
         </div>
         <button
@@ -601,9 +585,9 @@
       <div class="flex items-start gap-2.5">
         <i data-lucide="wifi-off" class="w-4 h-4 text-[#D97706] shrink-0 mt-0.5"></i>
         <div>
-          <p class="font-bold text-amber-950">Offline / Local LLM Not Connected</p>
+          <p class="font-bold text-amber-950">AI Assistant Offline</p>
           <p class="text-amber-800 mt-0.5 leading-relaxed">
-            The local RAI LLM gateway is currently disabled or unreachable. All inventory, borrow, return, and dispute features remain 100% operational.
+            The RAI AI gateway is currently disabled or unreachable. All inventory, borrow, return, and dispute features remain 100% operational.
           </p>
         </div>
       </div>
@@ -775,6 +759,22 @@
     </div>
   </div>
 
+  <!-- ======================================================================
+       MODAL 5: LINE ID GATE / PROFILE EDIT MODAL (Blocking on first login)
+       ====================================================================== -->
+  <div
+    id="modal-line-id"
+    class="rai-modal hidden fixed inset-0 z-[65] flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="line-id-modal-title"
+  >
+    <div
+      id="modal-line-id-content"
+      class="rai-modal-panel bg-white rounded-2xl shadow-2xl border border-orange-100 w-full max-w-sm my-auto overflow-hidden"
+    ></div>
+  </div>
+
   <!-- Toast Notification Stack -->
   <div
     id="toast-container"
@@ -799,7 +799,7 @@
     }
   </script>
 
-  <!-- Main ES6 Application Entrypoint -->
-  <script type="module" src="js/app.js"></script>
+  <!-- Main ES6 Application Entrypoint (v4.2 cache-busted) -->
+  <script type="module" src="./js/app.js?v=4.2"></script>
 </body>
 </html>

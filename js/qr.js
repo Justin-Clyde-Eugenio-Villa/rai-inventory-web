@@ -14,9 +14,9 @@ let onScanCallback = null;
 
 /**
  * Extracts a clean item_id from raw QR payloads:
+ *  - Full URL with ?item=RAI-... (or ?item_id= / ?id=)
  *  - Plain ID: "RAI-MCU-001"
  *  - JSON payload: {"item_id":"RAI-MCU-001"}
- *  - URL payload: https://.../index.html?item_id=RAI-MCU-001
  */
 export function parseQrItemId(decodedText) {
   const raw = String(decodedText || '').trim();
@@ -26,6 +26,7 @@ export function parseQrItemId(decodedText) {
   if (raw.startsWith('{') && raw.endsWith('}')) {
     try {
       const obj = JSON.parse(raw);
+      if (obj.item) return String(obj.item).trim();
       if (obj.item_id) return String(obj.item_id).trim();
       if (obj.id) return String(obj.id).trim();
     } catch {
@@ -33,11 +34,16 @@ export function parseQrItemId(decodedText) {
     }
   }
 
-  // URL with query param
-  if (/^https?:\/\//i.test(raw)) {
+  // Full URL or query-string payload (?item=RAI-... / ?item_id=... / ?id=...)
+  if (/^https?:\/\//i.test(raw) || raw.includes('?item=') || raw.includes('?item_id=')) {
     try {
-      const parsed = new URL(raw);
-      const qId = parsed.searchParams.get('item_id') || parsed.searchParams.get('id');
+      const parsed = /^https?:\/\//i.test(raw)
+        ? new URL(raw)
+        : new URL(raw, window.location.origin);
+      const qId =
+        parsed.searchParams.get('item') ||
+        parsed.searchParams.get('item_id') ||
+        parsed.searchParams.get('id');
       if (qId) return qId.trim();
       if (parsed.hash && parsed.hash.length > 1) {
         return decodeURIComponent(parsed.hash.slice(1)).trim();
@@ -163,17 +169,18 @@ export async function openQrModal(onDecoded) {
       selectEl.classList.remove('hidden');
 
       // Prefer rear/back/environment camera on mobile devices
-      const preferred =
-        availableCameras.find((c) => /back|rear|environment/i.test(c.label || '')) ||
-        availableCameras[0];
-      activeCameraId = preferred.id;
-      selectEl.value = activeCameraId;
+      const preferred = availableCameras.find((c) =>
+        /back|rear|environment/i.test(c.label || '')
+      );
+      activeCameraId = preferred ? preferred.id : null;
+      if (activeCameraId) selectEl.value = activeCameraId;
     } else {
       selectEl.classList.add('hidden');
-      activeCameraId = availableCameras[0]?.id || null;
+      activeCameraId = null;
     }
   }
 
+  // Default to rear camera ({ facingMode: 'environment' }) unless an explicit rear camera ID was identified
   if (activeCameraId) {
     await startCamera(activeCameraId);
   } else {

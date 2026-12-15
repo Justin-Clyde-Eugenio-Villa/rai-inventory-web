@@ -15,10 +15,11 @@ import {
   getItemById,
   getEffectiveUser,
   isAdmin,
+  canShowItemIds,
   getDefaultPoolForRole,
   getVisibleStockCounts,
   parseNumber,
-} from './state.js';
+} from './state.js?v=4.2';
 
 const CART_STORAGE_KEY = 'rai_cart_v3';
 
@@ -267,6 +268,7 @@ export function renderCartDrawer() {
   const user = getEffectiveUser();
   const restricted = user && String(user.standing || 'Good').trim() !== 'Good';
   const admin = isAdmin();
+  const showIds = canShowItemIds();
   const todayStr = toYmd(getTodayMidnight());
 
   // Normalize non-Admin cart items to role-appropriate pool ('Public' for Student, 'Auto' for Lecturer/Supervisor)
@@ -323,7 +325,11 @@ export function renderCartDrawer() {
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-mono-code text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(entry.item_id)}</span>
+                    ${
+                      showIds
+                        ? `<span class="font-mono-code text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">${escapeHtml(entry.item_id)}</span>`
+                        : ''
+                    }
                     ${
                       isBulk
                         ? `<span class="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">BULK</span>`
@@ -422,18 +428,18 @@ export function renderCartDrawer() {
     <form id="form-submit-cart" class="space-y-3">
       <div>
         <label for="cart-advisor-email" class="block text-xs font-bold text-slate-700 mb-1">
-          Advisor Email <span class="font-normal text-slate-400">(Optional)</span>
+          Notify / Lecturer Acknowledgement Email <span class="font-normal text-slate-400">(Optional)</span>
         </label>
         <input
           type="email"
           id="cart-advisor-email"
           name="advisor_email"
           value="${escapeHtml(cartState.advisor_email)}"
-          placeholder="advisor@kmitl.ac.th"
+          placeholder="lecturer@kmitl.ac.th or student@kmitl.ac.th"
           class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono-code focus:outline-none focus:ring-2 focus:ring-[#F97316]"
         />
         <p class="text-[11px] text-slate-500 mt-1">
-          Optional: send email confirmation link to project advisor
+          Lecturer email requires acknowledgement before approval; student email sends a notification only.
         </p>
       </div>
 
